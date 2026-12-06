@@ -1311,6 +1311,16 @@ function gracefulShutdown(signal: string) {
 
 process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));
 process.on('SIGINT', () => gracefulShutdown('SIGINT'));
+process.on('uncaughtException', (err) => {
+  logStructured('error', 'uncaught_exception_recovered', {
+    message: err?.message || String(err),
+  });
+});
+process.on('unhandledRejection', (reason) => {
+  logStructured('warn', 'unhandled_rejection_recovered', {
+    reason: reason instanceof Error ? reason.message : String(reason),
+  });
+});
 
 server.listen(PORT, HOST, () => {
   const netInfo = store.getActiveNetwork();

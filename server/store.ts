@@ -26,6 +26,7 @@ import {
   detectRealNetworkContext,
   inferDeviceTypeFromVendor,
   inspectRunningProcesses,
+  isVirtualNetworkAdapter,
   loadThreatIntelCache,
   lookupOuiVendor,
   parseYaraRulesFile,
@@ -822,10 +823,12 @@ export class GarudaStore {
       latency_ms: 1,
     });
 
-    // Include any additional distinct real non-loopback host interfaces (e.g., eth2)
+    // Include only additional distinct real physical host interfaces (skip virtual Hyper-V/WSL/VirtualBox/VMware/link-local NICs)
     let ifaceIdx = 1;
     for (const iface of ctx.host_interfaces) {
       if (iface.ip === ctx.local_ip) continue;
+      if (iface.is_link_local) continue;
+      if (isVirtualNetworkAdapter(iface.interface_name, iface.mac)) continue;
       const derivedMac =
         iface.mac !== '00:00:00:00:00:00' && !seenMacs.has(iface.mac.toUpperCase())
           ? iface.mac.toUpperCase()
@@ -862,6 +865,7 @@ export class GarudaStore {
     for (const arp of ctx.arp_neighbors) {
       const mac = arp.mac.toUpperCase();
       if (seenMacs.has(mac)) continue;
+      if (arp.ip.startsWith('169.254.') || isVirtualNetworkAdapter(arp.interface_name, mac)) continue;
       seenMacs.add(mac);
       const isGw = arp.ip === ctx.gateway_ip;
       const fp = fingerprintDevice({
@@ -1181,6 +1185,13 @@ export class GarudaStore {
           });
         }
       }
+    }
+
+    if (!this.settings.simulation_mode) {
+      // Remove legacy persisted virtual/hypervisor entries from prior scans (WSL, Hyper-V, VirtualBox, VMware)
+      this.devices = this.devices.filter(
+        (dev) => !isVirtualNetworkAdapter(dev.real_name || '', dev.mac || ''),
+      );
     }
 
     for (const dev of this.devices) {

@@ -1,8 +1,19 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { fingerprintDevice, normalizeCompanyName } from './deviceFingerprint';
+import {
+  fingerprintDevice,
+  normalizeCompanyName,
+  probeMdnsNeighbors,
+  probeNetbiosNames,
+  probeSsdpNeighbors,
+} from './deviceFingerprint';
 import { inspectTelemetryForThreats, THREAT_CATALOG } from './threatEngine';
-import { parseYaraRulesFile } from './osProbes';
+import {
+  activeSubnetSweep,
+  inferDeviceTypeFromVendor,
+  isVirtualNetworkAdapter,
+  parseYaraRulesFile,
+} from './osProbes';
 
 test('Universal Device Fingerprinting identifies HP OMEN, Amazon Alexa/Echo, Google Echo/Nest, and Motorola phones', () => {
   const hpOmen = fingerprintDevice({
@@ -222,4 +233,32 @@ test('Threat Engine returns clean verdict for benign normal telemetry', () => {
   assert.equal(res.verdict, 'clean');
   assert.equal(res.risk_score, 0);
   assert.equal(res.detections_count, 0);
+});
+
+test('Regression: generic HP OUI never leaks OMEN/Printer and Hyper-V/VirtualBox NICs are filtered cleanly', async () => {
+  const genericHp = fingerprintDevice({
+    ip: '192.168.0.102',
+    mac: '80:CE:62:6F:21:0B',
+  });
+  assert.doesNotMatch(genericHp.device_name, /omen|printer|canon/i);
+  assert.equal(genericHp.device_type, 'laptop');
+  assert.equal(inferDeviceTypeFromVendor('Hewlett Packard', false), 'laptop');
+
+  const hyperV = fingerprintDevice({
+    ip: '172.19.46.76',
+    mac: '00:15:5D:D0:C7:CA',
+  });
+  assert.doesNotMatch(hyperV.device_name, /surface|xbox/i);
+  assert.match(hyperV.device_name, /hyper-v|virtual/i);
+
+  assert.equal(isVirtualNetworkAdapter('vEthernet (WSL (Hyper-V firewall))', '00:15:5D:11:59:3A'), true);
+  assert.equal(isVirtualNetworkAdapter('Ethernet 2', '0A:00:27:00:00:02'), true);
+  assert.equal(isVirtualNetworkAdapter('Wi-Fi', '90:09:DF:D4:4C:9D'), false);
+
+  await assert.doesNotReject(async () => {
+    await activeSubnetSweep('127.0.0.1/24', '127.0.0.1', 50);
+    await probeSsdpNeighbors(40);
+    await probeMdnsNeighbors(40);
+    await probeNetbiosNames(['127.0.0.1'], 40);
+  });
 });

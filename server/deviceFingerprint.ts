@@ -261,13 +261,13 @@ const COMPANY_DEFAULT_DEVICE: Record<
   Google: { name: 'Google Pixel / Nest / Chromecast', type: 'speaker', os: 'Android / CastOS' },
   Amazon: { name: 'Amazon Echo (Alexa) / Fire Device', type: 'speaker', os: 'Amazon FireOS / Alexa' },
   Motorola: { name: 'Motorola Smartphone', type: 'phone', os: 'Android (Motorola)' },
-  HP: { name: 'HP PC / OMEN / Printer', type: 'laptop', os: 'Windows / HP Embedded' },
+  HP: { name: 'HP PC / Device', type: 'laptop', os: 'Windows / HP' },
   Dell: { name: 'Dell Laptop / Desktop', type: 'laptop', os: 'Windows / Linux' },
   Lenovo: { name: 'Lenovo Laptop / PC', type: 'laptop', os: 'Windows / Linux' },
   ASUS: { name: 'ASUS Laptop / Router', type: 'laptop', os: 'Windows / ASUSWRT' },
   Acer: { name: 'Acer Laptop / PC', type: 'laptop', os: 'Windows' },
   MSI: { name: 'MSI Gaming Laptop / PC', type: 'laptop', os: 'Windows' },
-  Microsoft: { name: 'Microsoft Surface / Xbox / PC', type: 'laptop', os: 'Windows / Xbox OS' },
+  Microsoft: { name: 'Microsoft Device', type: 'laptop', os: 'Windows' },
   Sony: { name: 'Sony PlayStation / Bravia / Xperia', type: 'gaming', os: 'PlayStation / Android' },
   LG: { name: 'LG Smart TV / Appliance', type: 'tv', os: 'LG webOS' },
   Xiaomi: { name: 'Xiaomi / Redmi / POCO Device', type: 'phone', os: 'Android (HyperOS)' },
@@ -312,10 +312,18 @@ export function fingerprintDevice(input: DeviceFingerprintInput): DeviceFingerpr
   const firstOctet = mac.length >= 2 ? parseInt(mac.slice(0, 2), 16) : NaN;
   const isRandomizedMac = !Number.isNaN(firstOctet) && (firstOctet & 2) !== 0;
 
-  // Layer 1: IEEE OUI Lookup (40,554 hardware manufacturers)
+  // Layer 1: IEEE OUI Lookup (40,554 hardware manufacturers) + explicit Hypervisor virtual OUIs
   const rawOuiVendor = mac ? lookupOuiVendor(mac) : 'Unknown Manufacturer';
   let company = normalizeCompanyName(rawOuiVendor);
-  if (rawOuiVendor !== 'Unknown Manufacturer' && rawOuiVendor !== 'Locally Administered / Virtual NIC') {
+  const virtualOuiLabel =
+    mac.startsWith('00:15:5D:') ? 'Hyper-V / WSL Virtual Switch' :
+    (mac.startsWith('08:00:27:') || mac.startsWith('0A:00:27:')) ? 'VirtualBox Virtual Adapter' :
+    (mac.startsWith('00:50:56:') || mac.startsWith('00:0C:29:') || mac.startsWith('00:05:69:')) ? 'VMware Virtual Adapter' :
+    null;
+  if (virtualOuiLabel) {
+    company = 'Virtual NIC';
+    evidence.push(`Hypervisor OUI (${mac.slice(0, 8)} → ${virtualOuiLabel})`);
+  } else if (rawOuiVendor !== 'Unknown Manufacturer' && rawOuiVendor !== 'Locally Administered / Virtual NIC') {
     evidence.push(`IEEE OUI (${mac.slice(0, 8)} → ${company})`);
   } else if (isRandomizedMac) {
     evidence.push('LAA Randomized Privacy MAC (iOS/Android/Windows MAC randomization)');
@@ -477,6 +485,13 @@ export function fingerprintDevice(input: DeviceFingerprintInput): DeviceFingerpr
     inferredOs = 'Amazon Alexa / FireOS';
     nameSource = 'port_fingerprint';
     confidence = 90;
+  } else if (virtualOuiLabel) {
+    deviceName = input.ip ? `${virtualOuiLabel} (${input.ip})` : virtualOuiLabel;
+    modelFamily = 'Virtual Network Adapter';
+    inferredType = 'laptop';
+    inferredOs = 'Virtual Switch / Hypervisor';
+    nameSource = 'ieee_oui';
+    confidence = 90;
   } else if (COMPANY_DEFAULT_DEVICE[company] && !input.open_ports?.some((p) => [62078, 3000, 3001, 8008, 8009, 5555].includes(p))) {
     const fallback = COMPANY_DEFAULT_DEVICE[company];
     deviceName = fallback.name;
@@ -598,7 +613,10 @@ export async function probeSsdpNeighbors(timeoutMs = 700): Promise<Map<string, A
 
   await new Promise<void>((resolve) => {
     let sock: dgram.Socket | null = null;
+    let closed = false;
     const finish = () => {
+      if (closed) return;
+      closed = true;
       try {
         sock?.close();
       } catch {
@@ -632,6 +650,7 @@ export async function probeSsdpNeighbors(timeoutMs = 700): Promise<Map<string, A
         }
       });
       sock.bind(0, () => {
+        if (closed || !sock) return;
         const probe = Buffer.from(
           'M-SEARCH * HTTP/1.1\r\n' +
             'HOST: 239.255.255.250:1900\r\n' +
@@ -639,7 +658,11 @@ export async function probeSsdpNeighbors(timeoutMs = 700): Promise<Map<string, A
             'MX: 1\r\n' +
             'ST: ssdp:all\r\n\r\n',
         );
-        sock?.send(probe, 1900, '239.255.255.250', () => {});
+        try {
+          sock.send(probe, 1900, '239.255.255.250', () => {});
+        } catch {
+          // ignore
+        }
       });
     } catch {
       clearTimeout(timer);
@@ -725,7 +748,10 @@ export async function probeMdnsNeighbors(timeoutMs = 550): Promise<Map<string, A
   const found = new Map<string, ActiveLanDeviceMetadata>();
   await new Promise<void>((resolve) => {
     let sock: dgram.Socket | null = null;
+    let closed = false;
     const finish = () => {
+      if (closed) return;
+      closed = true;
       try {
         sock?.close();
       } catch {
@@ -762,6 +788,7 @@ export async function probeMdnsNeighbors(timeoutMs = 550): Promise<Map<string, A
         found.set(rinfo.address, existing);
       });
       sock.bind(0, () => {
+        if (closed || !sock) return;
         const queries = [
           '_services._dns-sd._udp.local',
           '_googlecast._tcp.local',
@@ -773,7 +800,11 @@ export async function probeMdnsNeighbors(timeoutMs = 550): Promise<Map<string, A
           '_ipp._tcp.local',
         ];
         for (const q of queries) {
-          sock?.send(buildDnsQueryPacket(q, 12), 5353, '224.0.0.251', () => {});
+          try {
+            if (!closed) sock.send(buildDnsQueryPacket(q, 12), 5353, '224.0.0.251', () => {});
+          } catch {
+            // ignore
+          }
         }
       });
     } catch {
@@ -804,7 +835,10 @@ export async function probeNetbiosNames(ips: string[], timeoutMs = 450): Promise
 
   await new Promise<void>((resolve) => {
     let sock: dgram.Socket | null = null;
+    let closed = false;
     const finish = () => {
+      if (closed) return;
+      closed = true;
       try {
         sock?.close();
       } catch {
@@ -838,8 +872,13 @@ export async function probeNetbiosNames(ips: string[], timeoutMs = 450): Promise
         }
       });
       sock.bind(0, () => {
+        if (closed || !sock) return;
         for (const ip of targets) {
-          sock?.send(nbstatPacket, 137, ip, () => {});
+          try {
+            if (!closed) sock.send(nbstatPacket, 137, ip, () => {});
+          } catch {
+            // ignore
+          }
         }
       });
     } catch {

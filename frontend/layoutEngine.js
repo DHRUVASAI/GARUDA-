@@ -13,12 +13,15 @@
 
     if (/amazon echo|echo dot|alexa/i.test(name)) return "Echo Dot";
     if (/fire tv|firestick/i.test(name)) return "Fire TV";
-    if (/canon|g4070|printer/i.test(name)) return "Canon Printer";
+    if (/canon|g4070/i.test(name)) return "Canon Printer";
+    if (/epson|brother|pixma|laserjet|inkjet/i.test(name)) return "Printer";
     if (/galaxy|samsung|a73/i.test(name)) return `Galaxy (${octet})`;
     if (/realme/i.test(name)) return `Realme (${octet})`;
     if (/xiaomi|12t|redmi|poco/i.test(name)) return `Xiaomi (${octet})`;
     if (/motorola|moto|edge/i.test(name)) return `Moto (${octet})`;
-    if (/omen|hp omen/i.test(name)) return "HP OMEN";
+    if (/\bomen\b|hp omen/i.test(name)) return "HP OMEN";
+    if (/^hp\b|hewlett/i.test(name)) return octet ? `HP (${octet})` : "HP PC";
+    if (/virtual|hyper-v|wsl|vmware|vbox/i.test(name)) return octet ? `VM (${octet})` : "Virtual NIC";
     if (/xstream|iptv/i.test(name)) return "Xstream TV";
     if (/lg|webos/i.test(name)) return "LG Smart TV";
     if (/zyxel/i.test(name)) return "Zyxel GW";

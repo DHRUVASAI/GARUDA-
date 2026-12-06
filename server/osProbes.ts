@@ -1,4 +1,4 @@
-import { execFileSync } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import dgram from 'node:dgram';
 import dnsCore from 'node:dns';
@@ -525,6 +525,26 @@ export function lookupOuiVendor(mac: string): string {
   return 'Unknown Manufacturer';
 }
 
+export function isVirtualNetworkAdapter(name: string, mac: string): boolean {
+  const normMac = (mac || '').toUpperCase().replace(/-/g, ':');
+  if (
+    /(virtualbox|vbox|vmware|vethernet|hyper-v|\bwsl\b|docker|loopback|tailscale|zerotier|npcap|hamachi|bluetooth|teredo|isatap|wan miniport)/i.test(
+      name || '',
+    )
+  ) {
+    return true;
+  }
+  return (
+    normMac.startsWith('0A:00:27:') ||
+    normMac.startsWith('08:00:27:') ||
+    normMac.startsWith('00:15:5D:') ||
+    normMac.startsWith('00:50:56:') ||
+    normMac.startsWith('00:0C:29:') ||
+    normMac.startsWith('00:05:69:') ||
+    normMac.startsWith('02:42:AC:')
+  );
+}
+
 export function inferDeviceTypeFromVendor(vendor: string, isGateway = false): string {
   if (isGateway) return 'router';
   const v = (vendor || '').toLowerCase();
@@ -534,7 +554,7 @@ export function inferDeviceTypeFromVendor(vendor: string, isGateway = false): st
   if (/(apple|samsung|xiaomi|oneplus|oppo|vivo|realme|honor|motorola|google|nokia|hmd)/.test(v)) {
     return 'phone';
   }
-  if (/(hp |hewlett|canon|epson|brother|xerox|kyocera)/.test(v)) {
+  if (/(canon|epson|brother|xerox|kyocera)/.test(v)) {
     return 'printer';
   }
   if (/(lg |sony|hisense|tcl|skyworth|roku|vizio)/.test(v)) {
@@ -543,7 +563,7 @@ export function inferDeviceTypeFromVendor(vendor: string, isGateway = false): st
   if (/(amazon|espressif|tuya|raspberry|wyze|arlo|hikvision|sonos|bose|philips|wiz|nest)/.test(v)) {
     return 'iot';
   }
-  if (/(intel|dell|lenovo|microsoft|realtek|broadcom|vmware|virtual|container|locally administered)/.test(v)) {
+  if (/(hp |hewlett|intel|dell|lenovo|microsoft|realtek|broadcom|vmware|virtual|container|locally administered)/.test(v)) {
     return 'laptop';
   }
   return 'unknown';
@@ -563,6 +583,7 @@ function safeExec(cmd: string, args: string[], timeout = 1200): string | null {
     return execFileSync(cmd, args, {
       encoding: 'utf-8',
       timeout,
+      windowsHide: true,
       stdio: ['ignore', 'pipe', 'ignore'],
     });
   } catch {
@@ -645,18 +666,38 @@ export function detectRealWifiInfo(): RealWifiInfo | null {
   return null;
 }
 
-export function readCrossPlatformArpTable(): KernelArpEntry[] {
-  const procEntries = readKernelArpTable();
+export function readCrossPlatformArpTable(activeLocalIp?: string): KernelArpEntry[] {
+  const procEntries = readKernelArpTable().filter((e) => !isVirtualNetworkAdapter(e.interface_name, e.mac));
   if (procEntries.length > 0 || os.platform() === 'linux') {
     return procEntries;
   }
   const out = safeExec('arp', ['-a'], 1500);
   if (!out) return [];
+
   const entries: KernelArpEntry[] = [];
   const seen = new Set<string>();
-  const lineRegex = /(\d{1,3}(?:\.\d{1,3}){3})[^\r\n]*?((?:[0-9a-fA-F]{1,2}[:-]){5}[0-9a-fA-F]{1,2})/g;
-  let match: RegExpExecArray | null;
-  while ((match = lineRegex.exec(out)) !== null) {
+  const hasInterfaceSections = /^Interface:\s*\d{1,3}(?:\.\d{1,3}){3}/im.test(out);
+  const activeHeaderMatch =
+    activeLocalIp && hasInterfaceSections
+      ? new RegExp(`^Interface:\\s*${activeLocalIp.replace(/\./g, '\\.')}\\b`, 'im').test(out)
+      : false;
+
+  let currentIfaceIp: string | null = null;
+  const lineRegex = /(\d{1,3}(?:\.\d{1,3}){3})[^\r\n]*?((?:[0-9a-fA-F]{1,2}[:-]){5}[0-9a-fA-F]{1,2})/;
+
+  for (const rawLine of out.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    const hdr = /^Interface:\s*(\d{1,3}(?:\.\d{1,3}){3})\b/i.exec(line);
+    if (hdr) {
+      currentIfaceIp = hdr[1];
+      continue;
+    }
+    if (activeHeaderMatch && currentIfaceIp && currentIfaceIp !== activeLocalIp) {
+      continue;
+    }
+    const match = lineRegex.exec(line);
+    if (!match) continue;
     const ip = match[1];
     const mac = match[2]
       .replace(/-/g, ':')
@@ -665,11 +706,12 @@ export function readCrossPlatformArpTable(): KernelArpEntry[] {
       .join(':')
       .toUpperCase();
     if (mac === 'FF:FF:FF:FF:FF:FF' || mac === '00:00:00:00:00:00') continue;
-    if (ip.startsWith('224.') || ip.startsWith('239.') || ip.endsWith('.255')) continue;
+    if (ip.startsWith('224.') || ip.startsWith('239.') || ip.startsWith('169.254.') || ip.endsWith('.255')) continue;
+    if (isVirtualNetworkAdapter('', mac)) continue;
     const key = `${ip}|${mac}`;
     if (seen.has(key)) continue;
     seen.add(key);
-    entries.push({ ip, mac, interface_name: 'lan0', flags: '0x2' });
+    entries.push({ ip, mac, interface_name: currentIfaceIp || 'lan0', flags: '0x2' });
   }
   return entries;
 }
@@ -703,7 +745,6 @@ export function detectRealNetworkContext(): RealNetworkContext {
   const route = readKernelDefaultRoute();
   const vpn = detectActiveVpnInterface();
   const wifi = detectRealWifiInfo();
-  const arpNeighbors = readCrossPlatformArpTable();
 
   const hostInterfaces: RealHostInterface[] = [];
   for (const [name, addrs] of Object.entries(ifaces)) {
@@ -720,10 +761,6 @@ export function detectRealNetworkContext(): RealNetworkContext {
     }
   }
 
-  const isVirtualAdapter = (name: string, mac: string) =>
-    /(virtualbox|vbox|vmware|vethernet|hyper-v|wsl|docker|loopback|tailscale|zerotier|npcap|hamachi)/i.test(name) ||
-    mac.startsWith('0A:00:27:');
-
   const nonLinkLocal = hostInterfaces.filter((h) => !h.is_link_local);
   const routeGwPrefix =
     route?.gateway_ip && route.gateway_ip.includes('.')
@@ -733,9 +770,9 @@ export function detectRealNetworkContext(): RealNetworkContext {
   // Prefer interface matching OS default route IP, route subnet, active Wi-Fi interface, or non-virtual RFC1918 NIC
   const routable =
     (route?.interface_ip ? nonLinkLocal.find((h) => h.ip === route.interface_ip) : undefined) ||
-    (routeGwPrefix ? nonLinkLocal.find((h) => h.ip.startsWith(`${routeGwPrefix}.`) && !isVirtualAdapter(h.interface_name, h.mac)) : undefined) ||
+    (routeGwPrefix ? nonLinkLocal.find((h) => h.ip.startsWith(`${routeGwPrefix}.`) && !isVirtualNetworkAdapter(h.interface_name, h.mac)) : undefined) ||
     (wifi?.interface_name ? nonLinkLocal.find((h) => h.interface_name.toLowerCase() === wifi.interface_name!.toLowerCase()) : undefined) ||
-    nonLinkLocal.find((h) => !isVirtualAdapter(h.interface_name, h.mac)) ||
+    nonLinkLocal.find((h) => !isVirtualNetworkAdapter(h.interface_name, h.mac)) ||
     nonLinkLocal[0];
 
   const chosen = routable || hostInterfaces[0] || {
@@ -745,6 +782,22 @@ export function detectRealNetworkContext(): RealNetworkContext {
     cidr: '127.0.0.1/8',
     is_link_local: true,
   };
+
+  const virtualIfaces = hostInterfaces.filter((h) => isVirtualNetworkAdapter(h.interface_name, h.mac));
+  const virtualIps = new Set(virtualIfaces.map((h) => h.ip));
+  const virtualPrefixes = new Set(
+    virtualIfaces
+      .map((h) => h.ip.split('.').slice(0, 3).join('.'))
+      .filter((p) => p && !chosen.ip.startsWith(`${p}.`)),
+  );
+  const rawArpNeighbors = readCrossPlatformArpTable(routable ? chosen.ip : undefined);
+  const arpNeighbors = rawArpNeighbors.filter((e) => {
+    if (isVirtualNetworkAdapter(e.interface_name, e.mac)) return false;
+    if (virtualIps.has(e.interface_name)) return false;
+    const ePrefix = e.ip.split('.').slice(0, 3).join('.');
+    if (virtualPrefixes.has(ePrefix)) return false;
+    return true;
+  });
 
   // Look for any non-zero real MAC on the host interfaces
   const nonZeroHostMac =
@@ -797,7 +850,7 @@ export function detectRealNetworkContext(): RealNetworkContext {
 export async function activeSubnetSweep(
   subnetCidr: string,
   localIp: string,
-  timeoutMs = 750,
+  timeoutMs = 1100,
 ): Promise<void> {
   const m = subnetCidr.match(/^(\d{1,3}\.\d{1,3}\.\d{1,3})\.\d{1,3}\/(\d{1,2})$/);
   if (!m) return;
@@ -805,9 +858,34 @@ export async function activeSubnetSweep(
   const mask = Number(m[2]);
   if (mask < 20 || prefix.startsWith('127.') || prefix.startsWith('169.254.')) return;
 
-  const udpSock = dgram.createSocket('udp4');
+  const localHostIps = new Set<string>();
+  for (const addrs of Object.values(os.networkInterfaces())) {
+    if (!addrs) continue;
+    for (const a of addrs) {
+      if (a.family === 'IPv4' && !a.internal) localHostIps.add(a.address);
+    }
+  }
+  const canBindLocal = Boolean(localIp && localHostIps.has(localIp));
+
+  let udpSock: dgram.Socket | null = null;
+  let udpClosed = false;
+  const closeUdp = () => {
+    if (udpClosed) return;
+    udpClosed = true;
+    try {
+      udpSock?.close();
+    } catch {
+      // ignore
+    }
+  };
+
   const wakePayload = Buffer.from('GARUDA-ARP-WAKE');
+  const ssdpProbe = Buffer.from(
+    'M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: "ssdp:discover"\r\nMX: 1\r\nST: ssdp:all\r\n\r\n',
+  );
   const sockets: net.Socket[] = [];
+  const batchTimers: Array<ReturnType<typeof setTimeout>> = [];
+  let sweepEnded = false;
 
   try {
     const targets: string[] = [];
@@ -816,39 +894,100 @@ export async function activeSubnetSweep(
       if (ip !== localIp) targets.push(ip);
     }
 
-    // 1. Broadcast mDNS/SSDP/NBNS wake-up + unicast UDP burst across .1..254
-    for (const ip of targets) {
-      udpSock.send(wakePayload, 5353, ip, () => {});
-      udpSock.send(wakePayload, 137, ip, () => {});
+    // 1. Safe UDP socket bound to active LAN IP (when local) with mandatory error listener
+    try {
+      udpSock = dgram.createSocket({ type: 'udp4', reuseAddr: true });
+      udpSock.on('error', () => {
+        closeUdp();
+      });
+      const sendUdpBurst = () => {
+        if (udpClosed || !udpSock || sweepEnded) return;
+        try {
+          udpSock.send(ssdpProbe, 1900, '239.255.255.250', () => {});
+          udpSock.send(wakePayload, 5353, '224.0.0.251', () => {});
+        } catch {
+          // ignore
+        }
+        // Send unicast wake packets in quick bursts to avoid socket buffer exhaustion
+        let uIdx = 0;
+        const sendChunk = () => {
+          if (udpClosed || !udpSock || sweepEnded) return;
+          const end = Math.min(uIdx + 64, targets.length);
+          for (; uIdx < end; uIdx++) {
+            const ip = targets[uIdx];
+            try {
+              if (!udpClosed && udpSock) {
+                udpSock.send(wakePayload, 5353, ip, () => {});
+                udpSock.send(wakePayload, 137, ip, () => {});
+              }
+            } catch {
+              // ignore
+            }
+          }
+          if (uIdx < targets.length && !udpClosed && !sweepEnded) {
+            const bt = setTimeout(sendChunk, 45);
+            bt.unref();
+            batchTimers.push(bt);
+          }
+        };
+        sendChunk();
+      };
+      if (canBindLocal) {
+        udpSock.bind(0, localIp, sendUdpBurst);
+      } else {
+        udpSock.bind(0, sendUdpBurst);
+      }
+    } catch {
+      closeUdp();
     }
 
-    // 2. Fast TCP SYN probes on common mobile/TV/router ports (triggers OS ARP even if ICMP is blocked)
-    // Run in 2 waves to stay well under socket limits while completing in <750ms
-    const probePorts = [62078, 80, 8008];
+    // 2. Windows native .NET async ICMP sweep in parallel (wakes sleeping iOS/Android phones into ARP table)
+    if (os.platform() === 'win32' && process.env.NODE_ENV !== 'test' && /^\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(prefix)) {
+      const psScript = `$t=1..254|%{ [System.Net.NetworkInformation.Ping]::new().SendPingAsync('${prefix}.'+$_,200) }; [System.Threading.Tasks.Task]::WaitAll($t,${Math.max(400, timeoutMs - 100)})|Out-Null`;
+      try {
+        execFile(
+          'powershell',
+          ['-NoProfile', '-WindowStyle', 'Hidden', '-Command', psScript],
+          { timeout: timeoutMs + 250, windowsHide: true },
+          () => {},
+        );
+      } catch {
+        // non-fatal
+      }
+    }
+
+    // 3. Multi-port TCP SYN probes across .1..254 (triggers OS ARP even when ICMP/UDP are ignored)
+    const probePorts = [80, 62078, 443, 8008];
     await new Promise<void>((resolve) => {
       const timer = setTimeout(resolve, timeoutMs);
       timer.unref();
       let idx = 0;
       const batchSize = 64;
       const runBatch = () => {
+        if (sweepEnded) return;
         const end = Math.min(idx + batchSize, targets.length);
         for (; idx < end; idx++) {
           const ip = targets[idx];
-          const port = probePorts[idx % probePorts.length];
-          const s = new net.Socket();
-          sockets.push(s);
-          s.setTimeout(220);
-          s.on('error', () => s.destroy());
-          s.on('timeout', () => s.destroy());
-          s.on('connect', () => s.destroy());
-          try {
-            s.connect(port, ip);
-          } catch {
-            s.destroy();
+          const primaryPort = probePorts[idx % probePorts.length];
+          const secondaryPort = probePorts[(idx + 1) % probePorts.length];
+          for (const port of [primaryPort, secondaryPort]) {
+            const s = new net.Socket();
+            sockets.push(s);
+            s.setTimeout(220);
+            s.on('error', () => s.destroy());
+            s.on('timeout', () => s.destroy());
+            s.on('connect', () => s.destroy());
+            try {
+              s.connect(port, ip);
+            } catch {
+              s.destroy();
+            }
           }
         }
-        if (idx < targets.length) {
-          setTimeout(runBatch, 120);
+        if (idx < targets.length && !sweepEnded) {
+          const bt = setTimeout(runBatch, 110);
+          bt.unref();
+          batchTimers.push(bt);
         }
       };
       runBatch();
@@ -856,11 +995,9 @@ export async function activeSubnetSweep(
   } catch {
     // non-fatal best-effort wake sweep
   } finally {
-    try {
-      udpSock.close();
-    } catch {
-      // ignore
-    }
+    sweepEnded = true;
+    for (const bt of batchTimers) clearTimeout(bt);
+    closeUdp();
     for (const s of sockets) {
       try {
         s.destroy();
