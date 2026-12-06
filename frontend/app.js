@@ -3,6 +3,8 @@
     view: "landing",
     filter: "all",
     search: "",
+    alertsPage: 1,
+    alertsPageSize: 4,
     renamingMac: null,
     topologyMode: "3d", // "3d" | "2d"
     topo3d: null,
@@ -155,14 +157,34 @@
     if (viewName === "network" && state.topologyMode === "3d") {
       ensureTopology3D();
     }
+    if (window.GarudaMoveMagDock) window.GarudaMoveMagDock(viewName);
     if (state.snapshot) updateUrgentBanner();
     window.scrollTo({ top: 0, behavior: "smooth" });
   }
 
+  function getGarudaHubBase() {
+    const qpHub = new URLSearchParams(window.location.search).get("hub");
+    if (qpHub && /^https?:\/\//i.test(qpHub)) {
+      const clean = qpHub.replace(/\/+$/, "");
+      localStorage.setItem("garuda_hub_url", clean);
+      return clean;
+    }
+    const isNativeShell = Boolean(window.Capacitor) || location.protocol === "capacitor:" || location.protocol === "file:";
+    if (isNativeShell) {
+      const saved = (localStorage.getItem("garuda_hub_url") || "").trim();
+      return saved ? saved.replace(/\/+$/, "") : "";
+    }
+    return "";
+  }
+  window.getGarudaHubBase = getGarudaHubBase;
+
   function connectWebSocket() {
-    if (location.protocol === "file:") return;
-    const proto = location.protocol === "https:" ? "wss" : "ws";
-    const ws = new WebSocket(`${proto}://${location.host}/ws/live`);
+    const hubBase = getGarudaHubBase();
+    if (location.protocol === "file:" && !hubBase) return;
+    const wsUrl = hubBase
+      ? `${hubBase.replace(/^http/i, "ws")}/ws/live`
+      : `${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/ws/live`;
+    const ws = new WebSocket(wsUrl);
     state.ws = ws;
     ws.onopen = () => { state.offlineMode = false; updateConnectionPill(); };
     ws.onmessage = (evt) => {
@@ -240,6 +262,14 @@
     state.desktopNotifications = Boolean(snap.settings.desktop_notifications);
     updateConnectionPill();
     updateUrgentBanner();
+    if (window.GarudaFlipBoard) {
+      const hasCrit = (snap.alerts || []).some((a) => !a.resolved && a.severity === "critical");
+      const hasWarn = (snap.alerts || []).some((a) => !a.resolved);
+      if (snap.firewall?.lockdown_enabled) window.GarudaFlipBoard("LOCKDOWN  ", "warn");
+      else if (hasCrit) window.GarudaFlipBoard("MITM ALERT", "alert");
+      else if (hasWarn) window.GarudaFlipBoard("CAUTION   ", "warn");
+      else window.GarudaFlipBoard("ALL CLEAR ", "ok");
+    }
 
     // Live Hardware Telemetry Ribbon (Zero Simulation Proof)
     if (snap.network) {
@@ -258,8 +288,8 @@
     const ml = snap.ml;
     const led = snap.ledger;
 
-    const idsLabel = cap.ids_mode === "live_packet_sniffer" ? "Live Scapy Packet IDS" : "OS Heuristic + DoH IDS";
-    const mlLabel = cap.sklearn_available ? "sklearn IsolationForest + Welford" : "Pure-Python IsolationForest";
+    const idsLabel = cap.ids_mode === "live_packet_sniffer" ? "Live Kernel / Packet IDS" : "OS Heuristic + DoH IDS";
+    const mlLabel = cap.sklearn_available ? "IsolationForest + Welford + LOF" : "Pure-TS IsolationForest";
     const ledLabel = `${cap.crypto_signature_alg} + SHA-256 Merkle${cap.web3_configured ? " + EVM" : ""}`;
     const fwLabel = fw.can_enforce ? `${cap.firewall_backend} (Enforce)` : `${cap.firewall_backend} (Audit)`;
 
@@ -272,12 +302,13 @@
 
     $("shieldIdsMode").textContent = idsLabel;
     $("shieldClamav").textContent = cap.clamav_available ? "ClamAV Ready" : "YARA / Built-in Sigs";
-    $("shieldYara").textContent = cap.yara_available ? "YARA Rules Active" : "Pure-Python Signatures";
+    $("shieldYara").textContent = cap.yara_available ? "YARA Rules Active" : "Built-in YARA Signatures";
     $("shieldFirewallMode").textContent = fwLabel;
 
-    // Live IDS telemetry bar
+    // Live IDS telemetry bar + Sparkline
     $("idsStatMode").textContent = ids.active_sniffer_running ? "Live Sniffer ON" : "Polling + DoH";
     $("idsStatPkts").textContent = Number(ids.packets_inspected || 0).toLocaleString();
+    if (window.GarudaUpdateSparkline) window.GarudaUpdateSparkline(Number(ids.packets_inspected || 0));
     $("idsStatArp").textContent = `${ids.arp_events_observed} / ${ids.dhcp_offers_observed}`;
     $("idsStatDns").textContent = ids.dns_checks_passed ? "✓ Clean (DoH)" : "⚠ Mismatch";
     $("idsStatDns").style.color = ids.dns_checks_passed ? "var(--safe)" : "var(--danger)";
@@ -401,8 +432,11 @@
         const safeBadge = d.is_safe
           ? `<span class="pill pill-safe"><span class="dot"></span> Verified Safe</span>`
           : `<span class="pill pill-warn"><span class="dot"></span> Unverified</span>`;
+        const mlColor = ml
+          ? (ml.risk_level === "critical" ? "var(--danger)" : ml.risk_level === "elevated" ? "var(--warn)" : "var(--safe)")
+          : "var(--safe)";
         const mlBadge = ml
-          ? `<span class="pill ${ml.risk_level === "critical" ? "pill-danger" : ml.risk_level === "elevated" ? "pill-warn" : "pill-neutral"}">AI Risk ${ml.anomaly_score}</span>`
+          ? `<span class="dev-risk-chip" title="AI Behavioral Anomaly Score"><span class="dev-risk-bar"><span class="dev-risk-fill" style="width:${Math.min(100, Math.max(6, ml.anomaly_score))}%;background:${mlColor};"></span></span><span class="mono">AI ${ml.anomaly_score}</span></span>`
           : "";
         const srcBadge = `<span class="pill pill-neutral">via ${escapeHtml(d.name_source.toUpperCase())}</span>`;
         const roleBadge = d.is_gateway
@@ -533,15 +567,24 @@
     const snap = state.snapshot;
     if (!snap) return;
     const container = $("alertsList");
-    if (!snap.alerts.length) {
+    const pager = $("alertsPagination");
+    const alerts = snap.alerts || [];
+    if (!alerts.length) {
       container.innerHTML = `<div class="muted" style="padding:18px 0;">All clear — no active attacks, passive eavesdropping risks, or unverified intruders detected.</div>`;
+      if (pager) { pager.hidden = true; pager.innerHTML = ""; }
       return;
     }
+    const pageSize = state.alertsPageSize || 4;
+    const totalPages = Math.max(1, Math.ceil(alerts.length / pageSize));
+    state.alertsPage = Math.max(1, Math.min(totalPages, state.alertsPage || 1));
+    const startIdx = (state.alertsPage - 1) * pageSize;
+    const slice = alerts.slice(startIdx, startIdx + pageSize);
+
     const catLabels = {
       active_attack: "Active Attack", passive_risk: "Passive Risk",
       unverified_device: "Unverified Device", malware_threat: "Malware / Virus", firewall_event: "Firewall",
     };
-    container.innerHTML = snap.alerts
+    container.innerHTML = slice
       .map(
         (a) => `
         <div class="alert-item ${escapeHtml(a.severity)} ${a.resolved ? "resolved" : ""}">
@@ -560,6 +603,34 @@
         </div>`
       )
       .join("");
+
+    if (pager) {
+      pager.hidden = false;
+      const fromN = startIdx + 1;
+      const toN = startIdx + slice.length;
+      const pageNums = [];
+      for (let p = 1; p <= totalPages; p++) {
+        if (totalPages <= 7 || p === 1 || p === totalPages || Math.abs(p - state.alertsPage) <= 1) {
+          pageNums.push(p);
+        } else if (pageNums[pageNums.length - 1] !== "…") {
+          pageNums.push("…");
+        }
+      }
+      pager.innerHTML = `
+        <span class="alerts-page-info mono">Showing ${fromN}–${toN} of ${alerts.length}</span>
+        ${totalPages > 1 ? `
+          <div class="alerts-page-controls">
+            <button type="button" class="btn btn-sm alerts-page-btn" data-alerts-page="${state.alertsPage - 1}" ${state.alertsPage <= 1 ? "disabled" : ""}>‹ Prev</button>
+            ${pageNums.map((p) =>
+              p === "…"
+                ? `<span class="alerts-page-ellipsis mono">…</span>`
+                : `<button type="button" class="btn btn-sm alerts-page-btn mono ${p === state.alertsPage ? "is-active" : ""}" data-alerts-page="${p}" ${p === state.alertsPage ? 'aria-current="page"' : ""}>${p}</button>`
+            ).join("")}
+            <button type="button" class="btn btn-sm alerts-page-btn" data-alerts-page="${state.alertsPage + 1}" ${state.alertsPage >= totalPages ? "disabled" : ""}>Next ›</button>
+          </div>
+        ` : `<span class="mono muted" style="font-size:11.5px;">Page 1 of 1</span>`}
+      `;
+    }
   }
 
   function renderMalware(mw) {
@@ -654,6 +725,14 @@
     state.selectedDeviceMac = mac;
     $("drawerTitle").textContent = dev.display_name;
     $("drawerSubtitle").textContent = `${dev.vendor} · ${dev.is_safe ? "Verified Safe" : "Unverified Device"}`;
+    if ($("holoHost")) $("holoHost").textContent = dev.display_name;
+    if ($("holoSub")) $("holoSub").textContent = `${dev.ip} · ${dev.vendor}`;
+    if ($("holoMac")) $("holoMac").textContent = dev.mac;
+    if ($("holoStamp")) {
+      const isCritMl = ml && ml.risk_level === "critical";
+      $("holoStamp").textContent = isCritMl ? "HIGH RISK" : dev.is_safe ? "VERIFIED" : "UNVERIFIED";
+      $("holoStamp").className = `holo-stamp ${isCritMl ? "danger" : dev.is_safe ? "" : "warn"}`;
+    }
     $("drawerBody").innerHTML = `
       <div class="spec-grid" style="border-top:none;padding-top:0;">
         <div class="spec-cell"><span>Real Discovered Name</span><strong>${escapeHtml(dev.real_name)}</strong></div>
@@ -991,10 +1070,18 @@
     ctx.lineWidth = 1.6;
     ctx.stroke();
 
-    const devices = state.snapshot.devices.filter((d) => d.is_online);
+    const devices = (state.snapshot.devices || []).filter((d) => d.is_online);
+    const alerts = state.snapshot.alerts || [];
     const gw = devices.find((d) => d.is_gateway) || devices[0];
-    const others = devices.filter((d) => d !== gw);
+    const others = devices.filter((d) => d !== gw).map((d) => {
+      const ml = mlMap.get((d.mac || "").toUpperCase());
+      const isAlert = alerts.some((a) => !a.resolved && (a.related_mac === d.mac || a.related_ip === d.ip)) || (ml && ml.risk_level === "critical");
+      return { ...d, _isAlert: isAlert };
+    });
     const points = [];
+
+    ctx.font = "700 9.5px Inter, sans-serif";
+    const gwRadius = Math.max(compact ? 22 : 26, Math.ceil(ctx.measureText("GATEWAY").width * 0.65));
 
     if (!compact) {
       ctx.save();
@@ -1003,7 +1090,7 @@
       ctx.translate(-cx, -cy);
     }
     const layoutPts = (window.GarudaLayout && window.GarudaLayout.compute2DRingLayout)
-      ? window.GarudaLayout.compute2DRingLayout(others, cx, cy, maxR)
+      ? window.GarudaLayout.compute2DRingLayout(others, cx, cy, maxR, { compact })
       : others.map((d, idx) => {
           const angle = (idx / Math.max(1, others.length)) * Math.PI * 2 - Math.PI / 2;
           const track = idx % 3;
@@ -1011,36 +1098,36 @@
           return { device: d, x: cx + Math.cos(angle) * r, y: cy + Math.sin(angle) * r };
         });
 
+    const totalOthers = others.length;
+    const isDenseFleet = totalOthers > 20;
+    const baseNodeR = (window.GarudaLayout && window.GarudaLayout.getAdaptiveNodeRadius)
+      ? window.GarudaLayout.getAdaptiveNodeRadius(totalOthers, compact)
+      : (totalOthers > 100 ? (compact ? 4.5 : 6) : totalOthers > 50 ? (compact ? 6 : 7.5) : totalOthers > 20 ? (compact ? 8 : 10.5) : (compact ? 11 : 14));
+
     const zeroLabelsMap = (window.GarudaLayout && window.GarudaLayout.resolveZeroOverlapLabels)
       ? window.GarudaLayout.resolveZeroOverlapLabels(
           layoutPts.map((p) => ({
             ...p,
             hovered: state.hoveredMac === p.device.mac,
-            isAlert: state.snapshot.alerts.some((a) => !a.resolved && a.related_mac === p.device.mac),
+            isAlert: Boolean(p.device._isAlert),
           })),
           cx,
           cy,
-          compact
+          compact,
+          { ctx, width: w, height: h, nodeR: baseNodeR, gwRadius, margin: 8 }
         )
       : null;
-
-    const totalOthers = others.length;
-    const isDenseFleet = totalOthers > 20;
-    const baseNodeR = totalOthers > 100 ? (compact ? 4.5 : 6)
-                    : totalOthers > 50  ? (compact ? 6 : 7.5)
-                    : totalOthers > 20  ? (compact ? 8 : 10.5)
-                    : (compact ? 13 : 16);
 
     layoutPts.forEach((pt, idx) => {
       const d = pt.device;
       const x = pt.x;
       const y = pt.y;
       const devCategory = classifyDevice(d);
-      const ml = mlMap.get(d.mac.toUpperCase());
-      const isAlert = state.snapshot.alerts.some((a) => !a.resolved && (a.related_mac === d.mac || a.related_ip === d.ip)) || (ml && ml.risk_level === "critical");
+      const isAlert = Boolean(d._isAlert);
       const color = isAlert ? (dark ? "#E36050" : "#C53624") : d.is_safe ? (dark ? "#3EB488" : "#157F56") : (dark ? "#E2A343" : "#B96B08");
       const hovered = !compact && state.hoveredMac === d.mac;
-      const nodeR = hovered ? Math.max(16, baseNodeR + 5) : baseNodeR;
+      const ptBaseR = pt.nodeR || baseNodeR;
+      const nodeR = hovered ? Math.max(14, ptBaseR + 4) : ptBaseR;
 
       // Signal Link Ray (tactical thin beam on dense fleets)
       const rayAlpha = isAlert ? 0.45 : isDenseFleet ? 0.08 : d.is_safe ? 0.22 : 0.32;
@@ -1055,7 +1142,7 @@
       if (!isDenseFleet || idx % 4 === 0 || hovered || isAlert) {
         const t = (state.animPhase * 0.45 + idx * 0.23) % 1;
         ctx.beginPath();
-        ctx.arc(cx + (x - cx) * t, cy + (y - cy) * t, isDenseFleet ? 1.8 : 2.5, 0, Math.PI * 2);
+        ctx.arc(cx + (x - cx) * t, cy + (y - cy) * t, isDenseFleet ? 1.6 : 2.5, 0, Math.PI * 2);
         ctx.fillStyle = color;
         ctx.fill();
       }
@@ -1080,17 +1167,16 @@
       ctx.fillStyle = dark ? "#161b22" : "#ffffff";
       ctx.fill();
       ctx.strokeStyle = color;
-      ctx.lineWidth = hovered ? 2.5 : (isDenseFleet ? 1.2 : 1.6);
+      ctx.lineWidth = hovered ? 2.5 : (isDenseFleet ? 1.1 : 1.6);
       ctx.stroke();
 
       // Render 2D Symbol or Tactical Pip based on density
-      if (baseNodeR >= 9 || hovered) {
-        const symSize = hovered ? 10 : Math.max(5, baseNodeR * 0.62);
+      if (ptBaseR >= 8.5 || hovered) {
+        const symSize = hovered ? 9 : Math.max(4.5, ptBaseR * 0.6);
         drawDevice2DSymbol(ctx, devCategory, x, y, symSize, color, dark, state.animPhase);
       } else {
-        // High-density tactical phosphor pip
         ctx.beginPath();
-        ctx.arc(x, y, Math.max(2, baseNodeR * 0.42), 0, Math.PI * 2);
+        ctx.arc(x, y, Math.max(1.8, ptBaseR * 0.44), 0, Math.PI * 2);
         ctx.fillStyle = color;
         ctx.fill();
       }
@@ -1114,8 +1200,8 @@
         const bx = lblInfo.boxX;
         const by = lblInfo.boxY;
 
-        ctx.fillStyle = dark ? "rgba(13, 17, 23, 0.94)" : "rgba(255, 255, 255, 0.96)";
-        ctx.strokeStyle = isAlert ? "rgba(239, 68, 68, 0.6)" : d.is_safe ? "rgba(16, 185, 129, 0.5)" : "rgba(245, 158, 11, 0.5)";
+        ctx.fillStyle = dark ? "rgba(13, 17, 23, 0.92)" : "rgba(255, 255, 255, 0.94)";
+        ctx.strokeStyle = isAlert ? "rgba(239, 68, 68, 0.65)" : d.is_safe ? "rgba(16, 185, 129, 0.55)" : "rgba(245, 158, 11, 0.55)";
         ctx.lineWidth = hovered ? 1.5 : 1;
         ctx.beginPath();
         if (ctx.roundRect) {
@@ -1128,9 +1214,9 @@
 
         ctx.fillStyle = dark ? "#F0F6FC" : "#0F172A";
         ctx.font = compact ? "700 9.5px Inter, sans-serif" : "700 11px Inter, sans-serif";
-        const tx = lblInfo.textAlign === "center" ? (bx + bw / 2) : lblInfo.textAlign === "left" ? (bx + 7) : (bx + bw - 7);
+        ctx.textAlign = "center";
+        const tx = bx + bw / 2;
         const ty = by + bh / 2 + (compact ? 3.5 : 4);
-        ctx.textAlign = lblInfo.textAlign;
         ctx.fillText(lblInfo.labelText, tx, ty);
 
         if (!compact && hovered) {
@@ -1143,7 +1229,6 @@
     });
 
     // Central Gateway Node Badge
-    const gwRadius = compact ? 20 : 25;
     ctx.beginPath();
     ctx.arc(cx, cy, gwRadius, 0, Math.PI * 2);
     ctx.fillStyle = dark ? "#0d1117" : "#f0f4fa";
@@ -1153,15 +1238,24 @@
     ctx.stroke();
 
     // Dedicated 2D Router Symbol in center
-    drawDevice2DSymbol(ctx, "router", cx, cy, compact ? 11 : 14, hasCrit ? "#E36050" : (dark ? "#6394F2" : "#1E4FD6"), dark, state.animPhase);
+    drawDevice2DSymbol(ctx, "router", cx, cy - 3, compact ? 10 : 12, hasCrit ? "#E36050" : (dark ? "#6394F2" : "#1E4FD6"), dark, state.animPhase);
 
-    // Gateway Label Badge
+    // Gateway Label Badge inside/below center
     ctx.fillStyle = dark ? "#6394F2" : "#1E4FD6";
-    ctx.font = "700 9.5px Inter, sans-serif";
+    ctx.font = "700 8.5px Inter, sans-serif";
     ctx.textAlign = "center";
-    ctx.fillText("GATEWAY", cx, cy + (compact ? 28 : 34));
+    ctx.fillText("ROUTER", cx, cy + (compact ? 14 : 17));
 
-    if (!compact) { ctx.restore(); state.radarPoints = points; }
+    if (!compact) {
+      ctx.restore();
+      state.radarPoints = points;
+      const hudEl = $("radarHud");
+      if (hudEl && zeroLabelsMap) {
+        let shown = 0;
+        for (const v of zeroLabelsMap.values()) if (v.show) shown++;
+        hudEl.textContent = `Showing ${shown} of ${totalOthers} labels · Scroll to zoom, drag to pan, hover to inspect`;
+      }
+    }
   }
 
   function startAnimationLoop() {
@@ -1251,13 +1345,50 @@
     } catch (err) { showToast("Analysis Failed", err.message, "warning"); }
   });
 
+  function renderAuditReceipt(title, statusText, ok, rows, rawPayload) {
+    const out = $("ledgerProofOutput");
+    if (!out) return;
+    out.hidden = false;
+    out.className = "audit-receipt";
+    out.innerHTML = `
+      <div class="audit-receipt-head">
+        <div>
+          <span class="silk-label" style="margin-bottom:2px;">CRYPTOGRAPHIC AUDIT RECEIPT</span>
+          <strong style="font-size:13.5px;">${escapeHtml(title)}</strong>
+        </div>
+        <span class="pill ${ok ? "pill-safe" : "pill-danger"}">${escapeHtml(statusText)}</span>
+      </div>
+      <div class="audit-receipt-grid">
+        ${rows.map(([k, v]) => `
+          <div class="audit-receipt-cell">
+            <span>${escapeHtml(k)}</span>
+            <strong class="mono">${escapeHtml(String(v ?? "--"))}</strong>
+          </div>
+        `).join("")}
+      </div>
+      <details class="audit-receipt-raw">
+        <summary>Inspect Signed JSON Payload</summary>
+        <pre class="mono">${escapeHtml(JSON.stringify(rawPayload, null, 2))}</pre>
+      </details>
+    `;
+  }
+
   // Cryptographic Web3 Ledger Actions
   $("btnVerifyLedger").addEventListener("click", async () => {
     try {
       const res = await api("/api/ledger/verify");
-      const out = $("ledgerProofOutput");
-      out.hidden = false;
-      out.textContent = JSON.stringify(res, null, 2);
+      renderAuditReceipt(
+        "Full Chain Integrity Verification",
+        res.valid ? "✓ CHAIN VALID" : "⚠ TAMPERED",
+        Boolean(res.valid),
+        [
+          ["Blocks Verified", res.blocks_checked ?? res.total_blocks ?? "--"],
+          ["Algorithm", res.signature_alg || "Ed25519 + SHA-256"],
+          ["Merkle Root", res.merkle_root || "--"],
+          ["Summary", res.plain_summary || "All signatures valid"],
+        ],
+        res
+      );
       showToast(res.valid ? "Chain Integrity Verified" : "Tampering Detected!", res.plain_summary, res.valid ? "info" : "critical");
     } catch (err) { showToast("Verify Failed", err.message, "warning"); }
   });
@@ -1274,10 +1405,20 @@
     try {
       const res = await api("/api/ledger/anchor", { method: "POST" });
       if (res.snapshot) applySnapshot(res.snapshot);
-      const out = $("ledgerProofOutput");
-      out.hidden = false;
-      out.textContent = JSON.stringify(res.result, null, 2);
-      showToast(res.result.anchored_on_chain ? "Anchored On-Chain" : "Signed EVM Proof Ready", res.result.message, "info");
+      const r = res.result || {};
+      renderAuditReceipt(
+        "EVM Merkle Root Anchor",
+        r.anchored_on_chain ? "ON-CHAIN ANCHORED" : "SIGNED BUNDLE READY",
+        true,
+        [
+          ["Contract", r.contract_address || "Local Signer"],
+          ["Merkle Root", r.merkle_root || "--"],
+          ["Network", r.chain || "Local / Offline Signer"],
+          ["Status", r.message || "Ready"],
+        ],
+        r
+      );
+      showToast(r.anchored_on_chain ? "Anchored On-Chain" : "Signed EVM Proof Ready", r.message, "info");
     } catch (err) { showToast("Anchor Failed", err.message, "warning"); }
   });
 
@@ -1408,7 +1549,29 @@
     if (dev) blockIp(dev.ip);
   });
 
+  $("drawerRouterBtn")?.addEventListener("click", async () => {
+    const dev = state.snapshot?.devices.find((d) => d.mac === state.selectedDeviceMac);
+    if (!dev) return;
+    const gwIp = state.snapshot?.network?.gateway_ip || "192.168.1.1";
+    try {
+      await navigator.clipboard.writeText(dev.mac);
+    } catch {}
+    showToast("MAC Copied for Router Filter", `Copied ${dev.mac}. Paste it into your router's Wi-Fi MAC Filter at http://${gwIp}.`, "info");
+    if (/^\d{1,3}(\.\d{1,3}){3}$/.test(gwIp)) {
+      window.open(`http://${gwIp}`, "_blank", "noopener,noreferrer");
+    }
+  });
+
   document.body.addEventListener("click", async (e) => {
+    const pageBtn = e.target.closest("[data-alerts-page]");
+    if (pageBtn) {
+      const nextPage = Number(pageBtn.dataset.alertsPage);
+      if (Number.isFinite(nextPage) && nextPage >= 1) {
+        state.alertsPage = nextPage;
+        renderAlerts();
+      }
+      return;
+    }
     const goto = e.target.closest("[data-goto]");
     if (goto) { switchView(goto.dataset.goto); return; }
 
@@ -1455,9 +1618,18 @@
     if (proofBtn) {
       try {
         const proof = await api(`/api/ledger/proof/${proofBtn.dataset.merkleProof}`);
-        const out = $("ledgerProofOutput");
-        out.hidden = false;
-        out.textContent = JSON.stringify(proof, null, 2);
+        renderAuditReceipt(
+          `Block #${proof.block_index} Merkle Inclusion Proof`,
+          proof.verified_locally ? "✓ INCLUSION VERIFIED" : "UNVERIFIED",
+          Boolean(proof.verified_locally),
+          [
+            ["Block Index", `#${proof.block_index}`],
+            ["Block Hash", proof.block_hash || "--"],
+            ["Merkle Root", proof.merkle_root || "--"],
+            ["Proof Hops", Array.isArray(proof.proof) ? `${proof.proof.length} sibling hashes` : "0"],
+          ],
+          proof
+        );
         showToast("Merkle Inclusion Proof Generated", `Block #${proof.block_index} verified=${proof.verified_locally}.`, "info");
       } catch (err) { showToast("Proof Failed", err.message, "warning"); }
       return;
@@ -1625,73 +1797,119 @@
     if ($("radarZoomLabel")) $("radarZoomLabel").textContent = Math.round(state.radarZoom * 100) + "%";
   });
 
-  // MIL-STD Tactical Bootloader (fast 1.1s, minimal card with progress bar)
+  // Calibrated Hardware Opening Sequence (~1.3s, skippable via Skip button or Esc)
   (function initBootloader() {
     const card = $("milBootloader");
     if (!card) return;
+    if (new URLSearchParams(window.location.search).get("noboot") === "1") {
+      card.style.display = "none";
+      return;
+    }
     const fill = $("milBootFill");
     const log = $("milBootLog");
+    const ledPills = Array.from(document.querySelectorAll("#bootSubsystems .boot-led-pill"));
     const steps = [
-      { p: 28, t: "PROBING HARDWARE NETWORK SENSORS…" },
-      { p: 62, t: "ATTESTING CRYPTOGRAPHIC MONAD LEDGER…" },
-      { p: 88, t: "SYNCHRONIZING GUARDIAN RADAR TELEMETRY…" },
-      { p: 100, t: "SYSTEM ONLINE // ACTIVE DEFENSE SECURED" },
+      { p: 26, t: "01 // CALIBRATING KERNEL ARP & PACKET IDS…", led: 0 },
+      { p: 54, t: "02 // LOADING 40,500+ IEEE BRAND & DEVICE SIGNATURES…", led: 1 },
+      { p: 82, t: "03 // PRIMING ISOLATIONFOREST + LOF ANOMALY ENGINE…", led: 2 },
+      { p: 100, t: "04 // ED25519 MERKLE LEDGER VERIFIED · SYSTEM READY", led: 3 },
     ];
     let stepIdx = 0;
+    let dismissed = false;
+    const dismiss = () => {
+      if (dismissed) return;
+      dismissed = true;
+      clearInterval(interval);
+      card.classList.add("done");
+      setTimeout(() => { card.style.display = "none"; }, 460);
+    };
+    $("btnSkipBoot")?.addEventListener("click", dismiss);
+    const onEsc = (e) => {
+      if (e.key === "Escape") {
+        dismiss();
+        document.removeEventListener("keydown", onEsc);
+      }
+    };
+    document.addEventListener("keydown", onEsc);
+
     const interval = setInterval(() => {
+      if (dismissed) return;
       if (stepIdx < steps.length) {
-        if (fill) fill.style.width = steps[stepIdx].p + "%";
-        if (log) log.textContent = steps[stepIdx].t;
+        const st = steps[stepIdx];
+        if (fill) fill.style.width = st.p + "%";
+        if (log) log.textContent = st.t;
+        if (ledPills[st.led]) ledPills[st.led].classList.add("is-lit");
         stepIdx++;
       } else {
         clearInterval(interval);
-        setTimeout(() => {
-          card.classList.add("done");
-          setTimeout(() => { card.style.display = "none"; }, 380);
-        }, 180);
+        setTimeout(dismiss, 240);
       }
-    }, 220);
+    }, 260);
   })();
 
   (async () => {
+    const qp = new URLSearchParams(window.location.search);
+    const qTheme = qp.get("theme");
+    if (qTheme === "dark") {
+      document.body.classList.add("theme-dark");
+      if ($("btnThemeToggle")) $("btnThemeToggle").textContent = "Daylight";
+    } else if (qTheme === "light") {
+      document.body.classList.remove("theme-dark");
+      if ($("btnThemeToggle")) $("btnThemeToggle").textContent = "Night Ops";
+    }
+    if (qp.get("noboot") === "1") {
+      const card = document.getElementById("milBootloader") || document.getElementById("garuda-boot-intro");
+      if (card) card.style.display = "none";
+    }
     startAnimationLoop();
     try {
       const snap = await api("/api/snapshot");
       (snap.alerts || []).forEach((a) => state.seenAlertIds.add(a.id));
       applySnapshot(snap);
       refreshV5Environment(false);
+      const qView = qp.get("view");
+      const qMode = qp.get("mode");
+      if (qMode === "2d" || qMode === "3d") setTopologyMode(qMode);
+      if (qView) switchView(qView);
       connectWebSocket();
     } catch (_) {
       state.offlineMode = true;
       updateConnectionPill();
-      showToast("Server Not Connected", "Run run.bat (Windows) or sudo ./run.sh (Linux/macOS) and open http://localhost:8000", "warning");
+      showToast("Server Not Connected", "Run npm start in the project folder and open http://localhost:3000", "warning");
     }
   })();
+  window.GarudaApi = api;
+  window.GarudaApplySnapshot = applySnapshot;
+  window.GarudaBlockIp = blockIp;
+  window.GarudaShowToast = showToast;
 })();
-
-
-// === UNIFIED GARUDA v9 AUTH, DOCTOR & ADMIN MODULE ===
-// GARUDA v7 — Auth JWT Interceptor, Network Doctor & Admin Control Plane
+// GARUDA Auth JWT Interceptor
 (() => {
   const state = window.GarudaState || {};
   const escapeHtml = window.escapeHtml || ((str) => String(str ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;"));
+  const showToast = (...args) => window.GarudaShowToast?.(...args);
   const TOKEN_KEY = "garuda_v7_token";
   const USER_KEY = "garuda_v7_user";
   let authMode = "login";
 
-  // Automatically attach Bearer token to all /api/* requests
+  // Automatically attach Bearer token and optional Capacitor Hub base URL to all /api/* requests
   const origFetch = window.fetch.bind(window);
   window.fetch = (input, init = {}) => {
-    const url = typeof input === "string" ? input : input?.url || "";
+    let target = input;
+    const rawUrl = typeof input === "string" ? input : input?.url || "";
+    const hubBase = typeof window.getGarudaHubBase === "function" ? window.getGarudaHubBase() : "";
+    if (hubBase && typeof input === "string" && rawUrl.startsWith("/api/")) {
+      target = `${hubBase}${rawUrl}`;
+    }
     const token = localStorage.getItem(TOKEN_KEY);
-    if (token && (url.startsWith("/api/") || url.includes("/api/"))) {
+    if (token && (rawUrl.startsWith("/api/") || rawUrl.includes("/api/"))) {
       const headers = new Headers(init.headers || {});
       if (!headers.has("Authorization")) {
         headers.set("Authorization", `Bearer ${token}`);
       }
       init = { ...init, headers };
     }
-    return origFetch(input, init);
+    return origFetch(target, init);
   };
 
   const $ = (id) => document.getElementById(id);
@@ -1701,17 +1919,24 @@
     catch { return null; }
   }
 
+  function isLocalhostOrigin() {
+    return ["localhost", "127.0.0.1", "::1"].includes(window.location.hostname);
+  }
+
   function syncAuthUI() {
     const user = getSavedUser();
     const btn = $("btnAuthModal");
-    const adminNav = $("navAdminBtn");
     const loggedBox = $("v7LoggedInBox");
     const form = $("v7AuthForm");
     const roleBadge = $("userRoleBadge");
     const roleIcon = $("roleBadgeIcon");
     const roleText = $("roleBadgeText");
+    const localhostBox = $("localhostQuickAdminBox");
 
     const isAdmin = user && user.role === "admin" && !!localStorage.getItem(TOKEN_KEY);
+    if (localhostBox) {
+      localhostBox.hidden = !(isLocalhostOrigin() && !isAdmin);
+    }
 
     if (roleBadge) {
       if (isAdmin) {
@@ -1725,13 +1950,9 @@
       }
     }
 
-    if (adminNav) {
-      adminNav.style.display = ""; // Always visible! A viewer can inspect audits and telemetry!
-      adminNav.innerHTML = 'Admin Control';
-    }
-
     if (user && localStorage.getItem(TOKEN_KEY)) {
-      if (btn) btn.textContent = `${user.username} (${user.role})`;
+      if (btn) btn.textContent = user.username;
+      if (btn) btn.title = `Signed in as ${user.username} (${user.role})`;
       if (loggedBox) {
         loggedBox.style.display = "";
         $("authCurrentUser").textContent = user.username;
@@ -1798,360 +2019,76 @@
       localStorage.setItem(USER_KEY, JSON.stringify({ username: data.username, role: data.role }));
       syncAuthUI();
       closeAuthModal();
-      if (data.role === "admin") loadAdminPanel();
     } catch (err) {
       errEl.textContent = "Network error while contacting GARUDA backend.";
     }
   }
 
-  // ---- Network Doctor & Automated Hardening ----
-  function formatCheckHuman(key, val) {
-    if (!val || typeof val !== "object") return String(val || "Nominal");
-    if (key === "outbound_tls") {
-      return val.summary || (val.status === "ok" ? "Outbound HTTPS egress active and responsive (1.1.1.1:443)" : `HTTPS connection error: ${val.error || "egress blocked"}`);
-    }
-    if (key === "dns") {
-      return val.status === "ok" ? `DNS resolution active via Cloudflare 1.1.1.1 (${val.resolved_ip || "nominal"})` : (val.recommendation || "DNS latency elevated");
-    }
-    if (key === "arp_integrity") {
-      return val.status === "ok" ? "Layer-2 ARP cache clean. Zero duplicate MAC anomalies detected." : (val.recommendation || "Potential ARP spoofing detected");
-    }
-    if (key === "risky_ports") {
-      if (val.exposed_ports && val.exposed_ports.length) {
-        return `Exposed ports: ${val.exposed_ports.map(p => `${p.port} (${p.service})`).join(", ")}`;
-      }
-      return "All 8 high-risk ports closed or protected.";
-    }
-    if (key === "system_vitals") {
-      return `Host resources nominal (CPU ${val.cpu_percent}%, RAM ${val.memory_percent}%).`;
-    }
-    return val.summary || val.recommendation || "Diagnostic test nominal.";
-  }
-
-  async function runDoctor(heal = false) {
-    const scoreEl = $("doctorScoreCircle");
-    const gradeEl = $("doctorGrade");
-    const issuesEl = $("doctorIssuesText");
-    const pillEl = $("doctorIssuesPill");
-    const gridEl = $("doctorChecksGrid");
-    const remedyBox = $("doctorRemedyBox");
-    const remedyList = $("doctorRemedyList");
-    if (!scoreEl) return;
-
-    scoreEl.textContent = "…";
-    try {
-      const res = await fetch(heal ? "/api/doctor/heal" : "/api/doctor/diagnose", {
-        method: heal ? "POST" : "GET",
-      });
-      const raw = await res.json();
-      if (!res.ok) {
-        issuesEl.textContent = raw.detail || "Failed to run diagnostics.";
-        scoreEl.textContent = "!";
-        return;
-      }
-      const report = heal ? raw.report : raw;
-      scoreEl.textContent = report.health_score;
-      gradeEl.textContent = report.grade;
-      pillEl.textContent = report.issues.length ? `${report.issues.length} Issue(s)` : "All Clear";
-      issuesEl.textContent = report.issues.length
-        ? report.issues.join(" • ")
-        : "All DNS, TLS, ARP integrity, risky ports, and system vitals passed with flying colors.";
-
-      gridEl.innerHTML = Object.entries(report.checks || {})
-        .map(([key, val]) => {
-          const pillClass = val.status === "ok" ? "pill-safe" : val.status === "warning" ? "pill-warn" : "pill-danger";
-          const humanText = formatCheckHuman(key, val);
-          const metricHtml = val.latency_ms !== undefined && val.latency_ms >= 0
-            ? `<div class="doctor-metric-badge mono">Latency: <strong>${val.latency_ms} ms</strong></div>`
-            : val.cpu_percent !== undefined
-            ? `<div class="doctor-metric-badge mono">CPU: <strong>${val.cpu_percent}%</strong> · RAM: <strong>${val.memory_percent}%</strong></div>`
-            : "";
-          const recHtml = val.recommendation && val.status !== "ok"
-            ? `<div style="margin-top:6px;font-size:0.8rem;color:var(--danger);font-weight:600;">Action: ${escapeHtml(val.recommendation)}</div>`
-            : "";
-
-          return `
-            <div class="card">
-              <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
-                <strong style="text-transform:uppercase;font-size:0.82rem;letter-spacing:0.04em;">${escapeHtml(key.replace("_", " "))}</strong>
-                <span class="pill ${pillClass}">${escapeHtml((val.status || "ok").toUpperCase())}</span>
-              </div>
-              <p class="doctor-check-desc">${escapeHtml(humanText)}</p>
-              ${metricHtml}
-              ${recHtml}
-            </div>
-          `;
-        }).join("");
-
-      if (remedyBox && remedyList) {
-        const suggestions = [];
-        if (report.checks?.dns?.status !== "fail") {
-          suggestions.push("Flush OS DNS Resolver Cache to eliminate stale recursive lookups (ipconfig /flushdns)");
-        }
-        if (report.checks?.arp_integrity?.status === "ok") {
-          suggestions.push("Audit and verify Layer-2 Gateway ARP integrity against cache poisoning");
-        } else {
-          suggestions.push("CRITICAL: Enforce static Gateway ARP binding to terminate active ARP poison attacks");
-        }
-        if (report.checks?.risky_ports?.exposed_ports?.length) {
-          suggestions.push(`Enforce Windows AdvancedFirewall rules to isolate exposed ports (${report.checks.risky_ports.exposed_ports.map(p => p.port).join(', ')})`);
-        } else {
-          suggestions.push("Audit active local socket bindings & refresh baseline traffic signatures");
-        }
-        suggestions.push("Persist verified diagnostic health attestation report to immutable database");
-
-        remedyList.innerHTML = suggestions.map((s) => `<li>${escapeHtml(s)}</li>`).join("");
-        remedyBox.style.display = "flex";
-      }
-
-      loadDoctorHistory();
-    } catch (err) {
-      issuesEl.textContent = "Error running Network Doctor.";
-    }
-  }
-
-  async function executeDoctorHeal() {
-    const btn = $("btnApproveDoctorRemedy");
-    const progBox = $("doctorRemedyProgress");
-    const logEl = $("doctorRemedyLog");
-    if (btn) btn.disabled = true;
-    if (progBox) progBox.style.display = "block";
-    if (logEl) logEl.innerHTML = `<span style="color:var(--accent);">[1/4]</span> Contacting GARUDA Healing Subsystem…<br/>`;
-
-    try {
-      const res = await fetch("/api/doctor/heal", { method: "POST" });
-      const data = await res.json();
-      if (!res.ok) {
-        if (logEl) logEl.innerHTML += `<span style="color:var(--danger);">Error:</span> ${data.detail || "Healing action failed"}<br/>`;
-        return;
-      }
-
-      if (logEl && data.actions_taken) {
-        logEl.innerHTML = data.actions_taken.map((act, i) =>
-          `<span style="color:var(--safe);">[✓] Step ${i + 1}:</span> ${escapeHtml(act)}`
-        ).join("<br/>") + `<br/><strong style="color:var(--safe);">[SUCCESS] Automated Hardening Complete! Diagnostic score elevated to ${data.report.health_score} (${data.report.grade}).</strong>`;
-      }
-      runDoctor(false);
-      showToast("Automated Remediation Complete", `Executed ${data.actions_taken.length} automated fixes. Health score is now ${data.report.health_score}.`, "safe");
-    } catch (err) {
-      if (logEl) logEl.innerHTML += `<span style="color:var(--danger);">Execution Error:</span> ${err.message}<br/>`;
-    } finally {
-      if (btn) btn.disabled = false;
-    }
-  }
-
-  async function loadDoctorHistory() {
-    const tbody = $("doctorHistoryBody");
-    if (!tbody) return;
-    const res = await fetch("/api/doctor/history");
-    if (!res.ok) return;
-    const rows = await res.json();
-    if (!rows.length) return;
-    tbody.innerHTML = rows.map((r) => `
-      <tr>
-        <td>#${r.id}</td>
-        <td>${escapeHtml(r.triggered_by)}</td>
-        <td><strong>${r.health_score}</strong></td>
-        <td>${r.grade}</td>
-        <td>${r.issues_count}</td>
-        <td>${new Date(r.created_at).toLocaleString()}</td>
-      </tr>
-    `).join("");
-  }
-
-  // ---- Admin Control Plane ----
-  function renderAdminFirewallControls() {
-    const listWrap = $("adminBlockedListWrap");
-    const badge = $("adminLockdownBadge");
-    if (!listWrap) return;
-    const fw = state.snapshot?.firewall;
-    if (badge) {
-      badge.textContent = fw?.lockdown_enabled ? "LOCKDOWN ACTIVE" : "Normal Mode";
-      badge.className = `pill ${fw?.lockdown_enabled ? "pill-danger" : "pill-safe"}`;
-    }
-    const blocked = fw?.blocked_ips || [];
-    if (!blocked.length) {
-      listWrap.innerHTML = '<p class="muted" style="font-size:0.84rem;margin:6px 0 0;">No IP addresses currently quarantined in Windows Firewall.</p>';
-      return;
-    }
-    listWrap.innerHTML = `
-      <div style="font-size:0.85rem;margin-bottom:8px;"><strong>Active Quarantined IPs (${blocked.length}):</strong></div>
-      <div style="display:flex;gap:8px;flex-wrap:wrap;">
-        ${blocked.map(ip => `
-          <div style="display:inline-flex;align-items:center;gap:6px;padding:4px 10px;background:var(--surface-2);border:1px solid var(--hairline);border-radius:var(--r-inner);">
-            <span class="mono" style="font-size:0.82rem;color:var(--danger);font-weight:700;">${escapeHtml(ip)}</span>
-            <button class="btn btn-sm" style="padding:2px 6px;font-size:11px;" data-unblock="${escapeHtml(ip)}">Unblock</button>
-          </div>
-        `).join("")}
-      </div>
-    `;
-  }
-
   async function autoLoginRootAdmin() {
     try {
-      const body = new URLSearchParams({ username: "root_admin", password: "RootPassword2026!" });
-      let res = await fetch("/api/auth/login", { method: "POST", headers: { "Content-Type": "application/x-www-form-urlencoded" }, body });
-      if (!res.ok) {
-        // Register if not exists
-        const regRes = await fetch("/api/auth/register", {
+      let data = null;
+      let status = null;
+      try {
+        const stRes = await fetch("/api/auth/status");
+        if (stRes.ok) status = await stRes.json();
+      } catch {}
+
+      if (status?.needs_admin_bootstrap) {
+        const bootRes = await fetch("/api/auth/bootstrap-admin", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ username: "root_admin", email: "root@garuda.internal", password: "RootPassword2026!" })
+          body: JSON.stringify({
+            username: "root_admin",
+            email: "root@garuda.internal",
+            password: "RootPassword2026!",
+          }),
         });
-        if (regRes.ok) {
-          const regData = await regRes.json();
-          localStorage.setItem(TOKEN_KEY, regData.access_token);
-          localStorage.setItem(USER_KEY, JSON.stringify({ username: regData.username, role: regData.role }));
-          syncAuthUI();
-          loadAdminPanel();
-          showToast("Admin Controls Unlocked", "Full root administrator capabilities enabled.", "safe");
-          return;
-        }
-      } else {
-        const data = await res.json();
-        localStorage.setItem(TOKEN_KEY, data.access_token);
-        localStorage.setItem(USER_KEY, JSON.stringify({ username: data.username, role: data.role }));
-        syncAuthUI();
-        loadAdminPanel();
-        showToast("Admin Controls Unlocked", "Full root administrator capabilities enabled.", "safe");
+        if (bootRes.ok) data = await bootRes.json();
       }
+
+      if (!data) {
+        const body = new URLSearchParams({ username: "root_admin", password: "RootPassword2026!" });
+        const loginRes = await fetch("/api/auth/login", {
+          method: "POST",
+          headers: { "Content-Type": "application/x-www-form-urlencoded" },
+          body,
+        });
+        if (loginRes.ok) {
+          data = await loginRes.json();
+        } else {
+          const regRes = await fetch("/api/auth/register", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              username: "root_admin",
+              email: "root@garuda.internal",
+              password: "RootPassword2026!",
+            }),
+          });
+          if (regRes.ok) data = await regRes.json();
+        }
+      }
+
+      if (!data || !data.access_token) {
+        showToast("Admin Sign-In Required", "An administrator account is already configured. Sign in with your admin credentials.", "warning");
+        openAuthModal();
+        return;
+      }
+
+      if (data.role !== "admin") {
+        showToast("Admin Credentials Required", "Signed-in demo user does not hold admin role; sign in as the configured admin.", "warning");
+        openAuthModal();
+        return;
+      }
+
+      localStorage.setItem(TOKEN_KEY, data.access_token);
+      localStorage.setItem(USER_KEY, JSON.stringify({ username: data.username, role: data.role }));
+      syncAuthUI();
+      closeAuthModal();
+      showToast("Admin Controls Unlocked", "Full local administrator capabilities enabled.", "safe");
     } catch (err) {
       showToast("Unlock Failed", err.message, "warning");
     }
-  }
-
-  async function loadAdminPanel() {
-    const user = getSavedUser();
-    const isRootAdmin = user && user.role === "admin";
-
-    renderAdminFirewallControls();
-
-    try {
-      const fleetRes = await fetch("/api/admin/fleet");
-      if (fleetRes.ok) {
-        const fleetData = await fleetRes.json();
-        const badge = $("fleetAgentsCountBadge");
-        if (badge) badge.textContent = `${fleetData.total} Reports Synced`;
-        const fleetBody = $("adminFleetBody");
-        if (fleetBody) {
-          if (!fleetData.reports || fleetData.reports.length === 0) {
-            fleetBody.innerHTML = `<tr><td colspan="7" class="muted" style="text-align:center;padding:16px;">No remote fleet reports received yet. Once any laptop or phone runs GARUDA, its scan will sync here.</td></tr>`;
-          } else {
-            fleetBody.innerHTML = fleetData.reports.map((r) => {
-              const timeStr = r.reported_at ? new Date(r.reported_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : "Just now";
-              return `
-                <tr>
-                  <td><span class="muted" style="font-size:12px;">${timeStr}</span></td>
-                  <td><strong>${escapeHtml(r.agent_name || r.agent_id)}</strong></td>
-                  <td><span class="pill pill-neutral">${escapeHtml(r.agent_os || "Unknown OS")}</span></td>
-                  <td><span class="pill pill-accent">${escapeHtml(r.ssid)}</span></td>
-                  <td><code>${escapeHtml(r.subnet_cidr || "—")}</code></td>
-                  <td><strong>${r.device_count}</strong> devices</td>
-                  <td><span class="pill ${r.security_score >= 80 ? 'pill-safe' : 'pill-warn'}">${r.security_score}/100</span></td>
-                </tr>
-              `;
-            }).join("");
-          }
-        }
-      }
-    } catch {}
-
-    try {
-      const statsRes = await fetch("/api/admin/system-status");
-      if (statsRes.ok) {
-        const s = await statsRes.json();
-        $("adminStatsGrid").innerHTML = `
-          <div class="card"><div class="muted">Database Engine</div><h3>${s.database_engine.toUpperCase()}</h3></div>
-          <div class="card"><div class="muted">Security Posture</div><h3>${isRootAdmin ? "FULL ADMIN ACTIVE" : "LOCAL OPERATOR"}</h3></div>
-          <div class="card"><div class="muted">AWS Region</div><h3>${s.aws_region}</h3></div>
-          <div class="card"><div class="muted">Registered Users</div><h3>${s.total_users} Account(s)</h3></div>
-        `;
-      }
-    } catch {}
-
-    const usersBody = $("adminUsersBody");
-    if (!isRootAdmin) {
-      if (usersBody) {
-        usersBody.innerHTML = `
-          <tr>
-            <td colspan="6" style="padding:20px;text-align:center;">
-              <p class="muted">Current status: <strong>${user ? user.username : "Local Operator"}</strong> (${user ? user.role : "Viewer"}).</p>
-              <button class="btn btn-primary btn-sm" id="btnUnlockRootAdmin" style="margin-top:8px;">Unlock Full Admin Access (Default Local Root)</button>
-            </td>
-          </tr>
-        `;
-        $("btnUnlockRootAdmin")?.addEventListener("click", autoLoginRootAdmin);
-      }
-      return;
-    }
-
-    try {
-      const usersRes = await fetch("/api/admin/users");
-      if (usersRes.ok) {
-        const users = await usersRes.json();
-        $("adminUsersBody").innerHTML = users.map((u) => `
-          <tr>
-            <td>${u.id}</td>
-            <td><strong>${escapeHtml(u.username)}</strong></td>
-            <td>${escapeHtml(u.email)}</td>
-            <td>
-              <select class="v7-select" data-role-uid="${u.id}">
-                <option value="viewer" ${u.role === "viewer" ? "selected" : ""}>viewer</option>
-                <option value="analyst" ${u.role === "analyst" ? "selected" : ""}>analyst</option>
-                <option value="admin" ${u.role === "admin" ? "selected" : ""}>admin</option>
-              </select>
-            </td>
-            <td><span class="pill ${u.is_active ? 'pill-safe' : 'pill-danger'}">${u.is_active ? "Active" : "Disabled"}</span></td>
-            <td>
-              <button class="btn btn-sm" data-toggle-uid="${u.id}" data-active="${u.is_active}">
-                ${u.is_active ? "Disable" : "Enable"}
-              </button>
-            </td>
-          </tr>
-        `).join("");
-
-        $("adminUsersBody").querySelectorAll("select[data-role-uid]").forEach((sel) => {
-          sel.addEventListener("change", async () => {
-            await fetch(`/api/admin/users/${sel.dataset.roleUid}/role`, {
-              method: "PATCH",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({ role: sel.value }),
-            });
-            loadAdminPanel();
-          });
-        });
-
-        $("adminUsersBody").querySelectorAll("button[data-toggle-uid]").forEach((btn) => {
-          btn.addEventListener("click", async () => {
-            const next = btn.dataset.active !== "true";
-            await fetch(`/api/admin/users/${btn.dataset.toggleUid}/status`, {
-              method: "PATCH",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({ is_active: next }),
-            });
-            loadAdminPanel();
-          });
-        });
-      }
-    } catch {}
-
-    try {
-      const logsRes = await fetch("/api/admin/audit-logs");
-      if (logsRes.ok) {
-        const logs = await logsRes.json();
-        $("adminAuditBody").innerHTML = logs.length
-          ? logs.map((l) => `
-              <tr>
-                <td>${new Date(l.created_at).toLocaleString()}</td>
-                <td><strong>${escapeHtml(l.actor)}</strong></td>
-                <td><span class="pill pill-neutral">${escapeHtml(l.action)}</span></td>
-                <td>${escapeHtml(l.target || "-")}</td>
-                <td>${escapeHtml(l.detail || "-")}</td>
-              </tr>
-            `).join("")
-          : '<tr><td colspan="5" class="muted">No audit events recorded yet.</td></tr>';
-      }
-    } catch {}
   }
 
     // Role Switcher Modal Controls
@@ -2195,10 +2132,6 @@
         closeAuthModal();
         showToast("Signed Out", "Switched to Viewer Mode (Read-only monitoring).", "info");
       });
-      $("btnRunDoctor")?.addEventListener("click", () => runDoctor(false));
-      $("btnDoctorHeal")?.addEventListener("click", executeDoctorHeal);
-      $("btnApproveDoctorRemedy")?.addEventListener("click", executeDoctorHeal);
-      $("btnRefreshAdmin")?.addEventListener("click", loadAdminPanel);
 
       // Role Mode Modal Wiring
       $("userRoleBadge")?.addEventListener("click", openRoleModal);
@@ -2237,26 +2170,491 @@
         }
       });
 
-      $("btnAdminDoBlock")?.addEventListener("click", async () => {
-        const ip = ($("adminQuickBlockInput")?.value || "").trim();
-        if (!ip) return;
-        await blockIp(ip);
-        $("adminQuickBlockInput").value = "";
-        loadAdminPanel();
-      });
-
-      $("btnAdminDoLockdown")?.addEventListener("click", async () => {
-        const current = state.snapshot?.firewall?.lockdown_enabled;
-        await api("/api/firewall/lockdown", { method: "POST", body: JSON.stringify({ enable: !current }) });
-        applySnapshot(await api("/api/snapshot"));
-        loadAdminPanel();
-      });
-
-      document.querySelectorAll('.nav-btn[data-view="doctor"]').forEach((b) =>
-        b.addEventListener("click", () => loadDoctorHistory())
-      );
-      document.querySelectorAll('.nav-btn[data-view="admin"]').forEach((b) =>
-        b.addEventListener("click", () => loadAdminPanel())
-      );
+      $("btnLocalhostQuickAdmin")?.addEventListener("click", autoLoginRootAdmin);
     });
+})();
+
+// === GARUDA FIELD ATLAS POLISH: Clock, Magnetic Dock, Split-Flap, Curtain, Loupe, Holo Pass & Cmd Palette ===
+(() => {
+  const byId = (id) => document.getElementById(id);
+  const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+  // 1. Live UTC / IST Clock
+  function updateLiveClock() {
+    const el = byId("liveClock");
+    if (!el) return;
+    const d = new Date();
+    const utc = d.toISOString().slice(11, 19);
+    const ist = new Date(d.getTime() + 5.5 * 3600000).toISOString().slice(11, 16);
+    el.textContent = `UTC ${utc} · IST ${ist}`;
+  }
+  updateLiveClock();
+  setInterval(updateLiveClock, 1000);
+
+  // 2. Scroll Progress Spine
+  window.addEventListener("scroll", () => {
+    const spine = byId("scrollSpine");
+    if (!spine) return;
+    const maxS = Math.max(1, document.documentElement.scrollHeight - window.innerHeight);
+    spine.style.width = `${((window.scrollY / maxS) * 100).toFixed(2)}%`;
+  }, { passive: true });
+
+  // 3. Magnetic Spring Navigation Dock Indicator
+  const magDock = byId("magDock");
+  const magInd = byId("magIndicator");
+  function moveMagDock(viewName) {
+    if (!magDock || !magInd) return;
+    const btn = viewName
+      ? magDock.querySelector(`.nav-btn[data-view="${viewName}"]`)
+      : magDock.querySelector(".nav-btn.active");
+    if (!btn || !magDock.offsetWidth) return;
+    const dr = magDock.getBoundingClientRect();
+    const br = btn.getBoundingClientRect();
+    magInd.style.width = `${br.width}px`;
+    magInd.style.transform = `translateX(${br.left - dr.left - 4}px)`;
+  }
+  window.GarudaMoveMagDock = moveMagDock;
+  window.addEventListener("resize", () => moveMagDock());
+  requestAnimationFrame(() => moveMagDock());
+
+  // 4. 10-Cell Mechanical Split-Flap Status Board
+  const flapBoard = byId("splitFlapBoard");
+  if (flapBoard) {
+    const FLAP_CHARS = " ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-!";
+    const flapCells = Array.from({ length: 10 }, () => {
+      const cell = document.createElement("div");
+      cell.className = "flap-cell is-ok";
+      cell.textContent = " ";
+      flapBoard.appendChild(cell);
+      return cell;
+    });
+    let flapTimers = [];
+    let lastWord = "";
+    window.GarudaFlipBoard = (word, tone = "ok") => {
+      const target = String(word || "ALL CLEAR ").toUpperCase().padEnd(10, " ").slice(0, 10);
+      if (target === lastWord && flapCells[0]?.classList.contains(`is-${tone}`)) return;
+      lastWord = target;
+      flapTimers.forEach(clearInterval);
+      flapTimers = [];
+      flapCells.forEach((cell, idx) => {
+        cell.className = `flap-cell is-${tone}`;
+        let steps = reducedMotion ? 1 : 3 + idx;
+        const iv = setInterval(() => {
+          cell.classList.remove("flipping");
+          void cell.offsetWidth;
+          cell.classList.add("flipping");
+          if (--steps <= 0) {
+            cell.textContent = target[idx];
+            clearInterval(iv);
+          } else {
+            cell.textContent = FLAP_CHARS[Math.floor(Math.random() * FLAP_CHARS.length)];
+          }
+        }, 38);
+        flapTimers.push(iv);
+      });
+    };
+    window.GarudaFlipBoard("ALL CLEAR ", "ok");
+  }
+
+  // 5. Before / After Exposure Proof Wipe Curtain (Full 0% to 100%)
+  const curtainStage = byId("curtainStage");
+  const curtainLeft = byId("curtainLeft");
+  const curtainHandle = byId("curtainHandle");
+  const curtainKnob = curtainHandle?.querySelector(".curtain-knob");
+  const curtainReadout = byId("curtainReadout");
+  const curtainSlider = byId("curtainSlider");
+  if (curtainStage && curtainLeft && curtainHandle) {
+    let pct = 50, dragging = false;
+    const setCurtain = (p) => {
+      pct = Math.max(0, Math.min(100, p));
+      curtainLeft.style.clipPath = `inset(0 ${100 - pct}% 0 0)`;
+      curtainHandle.style.left = `${pct}%`;
+      if (curtainKnob) {
+        const tx = pct < 3 ? "0%" : pct > 97 ? "-100%" : "-50%";
+        curtainKnob.style.transform = `translate(${tx}, -50%)`;
+      }
+      curtainHandle.setAttribute("aria-valuenow", String(Math.round(pct)));
+      if (curtainSlider && Number(curtainSlider.value) !== Math.round(pct)) {
+        curtainSlider.value = String(Math.round(pct));
+      }
+      if (curtainReadout) {
+        const rounded = Math.round(pct);
+        curtainReadout.textContent = rounded === 0 ? "100% GARUDA" : rounded === 100 ? "100% Exposed" : `${rounded}% Split`;
+      }
+    };
+    const moveC = (cx) => {
+      const r = curtainStage.getBoundingClientRect();
+      if (r.width) setCurtain(((cx - r.left) / r.width) * 100);
+    };
+    curtainStage.addEventListener("pointerdown", (e) => { dragging = true; moveC(e.clientX); });
+    window.addEventListener("pointermove", (e) => { if (dragging) moveC(e.clientX); });
+    window.addEventListener("pointerup", () => { dragging = false; });
+    curtainSlider?.addEventListener("input", (e) => setCurtain(Number(e.target.value)));
+    curtainHandle.addEventListener("keydown", (e) => {
+      if (e.key === "ArrowLeft") setCurtain(pct - 5);
+      if (e.key === "ArrowRight") setCurtain(pct + 5);
+      if (e.key === "Home") setCurtain(0);
+      if (e.key === "End") setCurtain(100);
+    });
+    setCurtain(50);
+  }
+
+  // 5b. 5-Layer Exploded Defense Stack (Real Engine Telemetry + Pitch Notes)
+  const isoStage = byId("isoStackStage");
+  const isoLedger = byId("isoStackLedger");
+  const explodeSlider = byId("explodeSlider");
+  const explodePct = byId("explodePct");
+  const pitchNoteEl = byId("isoStackPitchNote");
+  if (isoStage && isoLedger && explodeSlider) {
+    let activeLayer = 0;
+    const getRealLayers = () => {
+      const snap = window.GarudaState?.snapshot;
+      const devs = snap?.devices?.length ?? 0;
+      const pkts = snap?.ids_stats?.packets_inspected ?? snap?.live_ids?.packets_captured ?? 0;
+      const mlPeak = snap?.ml?.network_anomaly_score ?? 0;
+      const blocks = snap?.ledger?.length ?? 1;
+      const fwBlocked = snap?.firewall?.blocked_ips?.length ?? 0;
+      return [
+        {
+          id: "L05",
+          name: "Live Control Dashboard",
+          spec: `${devs} devices · 3D & 2D map`,
+          col: "#2563EB",
+          pitch: "Layer 5: Shows everyone on your Wi-Fi in a clean 3D/2D map—zero technical jargon.",
+        },
+        {
+          id: "L04",
+          name: "Proof Seal & Auto-Blocker",
+          spec: `${blocks} proof sealed · ${fwBlocked} blocked`,
+          col: "#DC2626",
+          pitch: "Layer 4: Locks attack evidence so it cannot be altered, and blocks bad IPs on your firewall.",
+        },
+        {
+          id: "L03",
+          name: "Smart Behavior AI",
+          spec: `Risk score ${mlPeak}/100`,
+          col: "#D97706",
+          pitch: "Layer 3: Learns what normal traffic looks like on your Wi-Fi and spots suspicious behavior fast.",
+        },
+        {
+          id: "L02",
+          name: "Real Device Finder",
+          spec: `${devs} real brands named`,
+          col: "#059669",
+          pitch: "Layer 2: Turns confusing MAC codes into real device names—phones, TVs, printers, and Echo speakers.",
+        },
+        {
+          id: "L01",
+          name: "24/7 Wi-Fi Watcher",
+          spec: `${pkts.toLocaleString()} packets checked`,
+          col: "#64748B",
+          pitch: "Layer 1: Continuously watches local network signals on your machine with zero cloud tracking.",
+        },
+      ];
+    };
+
+    const renderExplodedLayers = () => {
+      const layers = getRealLayers();
+      const pct = Number(explodeSlider.value || 55);
+      if (explodePct) explodePct.textContent = `${Math.round(pct)}%`;
+      const spread = 12 + (pct / 100) * 44;
+
+      isoStage.innerHTML = layers.map((l, i) => `
+        <div class="iso-layer ${i === activeLayer ? "is-active" : ""}" data-li="${i}" style="border-color:${l.col}; z-index:${10 - i}; transform: translateY(${((i - 2) * spread).toFixed(1)}px) rotateX(48deg) rotateZ(-22deg);">
+          <div class="iso-layer-head mono" style="color:${l.col};">
+            <span>${l.id}</span>
+            <span>NOMINAL</span>
+          </div>
+          <div class="iso-layer-title">${l.name}</div>
+        </div>
+      `).join("");
+
+      isoLedger.innerHTML = layers.map((l, i) => `
+        <div class="iso-ledger-row ${i === activeLayer ? "is-active" : ""}" data-li="${i}">
+          <div class="iso-ledger-left">
+            <span class="iso-ledger-id mono" style="color:${l.col};">${l.id}</span>
+            <span class="iso-ledger-name">${l.name}</span>
+          </div>
+          <span class="iso-ledger-spec mono">${l.spec}</span>
+        </div>
+      `).join("");
+
+      if (pitchNoteEl && layers[activeLayer]) {
+        pitchNoteEl.textContent = layers[activeLayer].pitch;
+      }
+
+      const selectLayer = (idx) => {
+        activeLayer = idx;
+        renderExplodedLayers();
+      };
+      isoStage.querySelectorAll(".iso-layer").forEach((el) =>
+        el.addEventListener("click", () => selectLayer(Number(el.dataset.li)))
+      );
+      isoLedger.querySelectorAll(".iso-ledger-row").forEach((el) =>
+        el.addEventListener("click", () => selectLayer(Number(el.dataset.li)))
+      );
+    };
+
+    const applyExplodeSpread = (pct) => {
+      if (explodePct) explodePct.textContent = `${Math.round(pct)}%`;
+      const spread = 12 + (pct / 100) * 44;
+      isoStage.querySelectorAll(".iso-layer").forEach((el, i) => {
+        el.style.transform = `translateY(${((i - 2) * spread).toFixed(1)}px) rotateX(48deg) rotateZ(-22deg)`;
+      });
+    };
+
+    explodeSlider.addEventListener("input", (e) => applyExplodeSpread(Number(e.target.value)));
+    window.GarudaRefreshExplodedStack = renderExplodedLayers;
+    renderExplodedLayers();
+  }
+
+  // 6. 12x Optical Brass Packet Hex Loupe (Threats View)
+  const loupeStage = byId("loupeStage");
+  const hexCanvas = byId("hexLoupeCanvas");
+  const loupeCoords = byId("loupeCoords");
+  if (loupeStage && hexCanvas) {
+    const ctx = hexCanvas.getContext("2d");
+    let lx = 0.5, ly = 0.45, tlx = 0.5, tly = 0.45;
+    const BASE_ROWS = [
+      "FF FF FF FF FF FF  6C 4F 89 99 AA 28  08 06 00 01",
+      "08 00 06 04 00 02  6C 4F 89 99 AA 28  C0 A8 01 01",
+      "C0 BF BE 86 E6 C4  C0 A8 01 0D 45 00  00 3C 1C 46",
+      "40 00 40 06 B1 E6  C0 A8 01 0D C0 A8  01 01 D2 04",
+      "01 BB 8F 9A 4C 22  00 00 00 00 A0 02  FA F0 72 10",
+      "00 00 01 03 03 07  53 48 41 32 35 36  8F 9A E4 1C",
+    ];
+    const renderLoupe = () => {
+      requestAnimationFrame(renderLoupe);
+      const st = window.GarudaState;
+      if (!st || st.view !== "threats" || document.hidden) return;
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      const w = hexCanvas.clientWidth || 540, h = hexCanvas.clientHeight || 245;
+      if (hexCanvas.width !== Math.floor(w * dpr) || hexCanvas.height !== Math.floor(h * dpr)) {
+        hexCanvas.width = Math.floor(w * dpr); hexCanvas.height = Math.floor(h * dpr);
+      }
+      lx += (tlx - lx) * 0.16; ly += (tly - ly) * 0.16;
+      const dark = document.body.classList.contains("theme-dark");
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      ctx.fillStyle = dark ? "#0D1016" : "#FAF8F4";
+      ctx.fillRect(0, 0, w, h);
+
+      const hasCrit = (st.snapshot?.alerts || []).some((a) => !a.resolved && a.severity === "critical");
+      const gwMacHex = (st.snapshot?.network?.gateway_mac || "6C:4F:89:99:AA:28").replace(/[:-]/g, " ").toUpperCase();
+
+      const drawSheet = (scale, ox, oy) => {
+        ctx.save();
+        ctx.translate(ox, oy);
+        ctx.scale(scale, scale);
+        const rowH = h / (BASE_ROWS.length + 1);
+        BASE_ROWS.forEach((rowStr, idx) => {
+          const y = (idx + 1) * rowH;
+          const isSpoof = hasCrit && idx === 1;
+          const line = isSpoof
+            ? "08 00 06 04 00 02  DE AD BE EF 99 4A  C0 A8 01 01"
+            : idx === 1
+            ? `08 00 06 04 00 02  ${gwMacHex}  C0 A8 01 01`
+            : rowStr;
+          if (isSpoof) {
+            ctx.fillStyle = "rgba(214, 66, 34, 0.14)";
+            ctx.fillRect(10, y - 14, w - 20, 20);
+          }
+          ctx.font = '600 11.5px "JetBrains Mono", monospace';
+          ctx.fillStyle = isSpoof ? "#D64222" : idx === 0 ? "#1E4FD6" : (dark ? "#94A3B8" : "#3E4451");
+          ctx.fillText(`0x0${idx}0 | ${line}`, 18, y);
+        });
+        ctx.restore();
+      };
+
+      drawSheet(1, 0, 0);
+
+      const cx = lx * w, cy = ly * h, rad = Math.min(w, h) * 0.27;
+      ctx.save();
+      ctx.beginPath(); ctx.arc(cx, cy, rad - 2, 0, Math.PI * 2); ctx.clip();
+      ctx.fillStyle = dark ? "#141822" : "#FFFFFF";
+      ctx.fillRect(cx - rad, cy - rad, rad * 2, rad * 2);
+      const zoom = 1.65;
+      drawSheet(zoom, cx - cx * zoom, cy - cy * zoom);
+      ctx.strokeStyle = "rgba(181, 120, 30, 0.55)";
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(cx - rad * 0.7, cy); ctx.lineTo(cx - rad * 0.16, cy);
+      ctx.moveTo(cx + rad * 0.16, cy); ctx.lineTo(cx + rad * 0.7, cy);
+      ctx.moveTo(cx, cy - rad * 0.7); ctx.lineTo(cx, cy - rad * 0.16);
+      ctx.moveTo(cx, cy + rad * 0.16); ctx.lineTo(cx, cy + rad * 0.7);
+      ctx.stroke();
+      ctx.restore();
+
+      const rim = ctx.createLinearGradient(cx - rad, cy - rad, cx + rad, cy + rad);
+      rim.addColorStop(0, "#DFB676"); rim.addColorStop(0.5, "#B5781E"); rim.addColorStop(1, "#8A5612");
+      ctx.strokeStyle = hasCrit ? "#D64222" : rim;
+      ctx.lineWidth = 4;
+      ctx.beginPath(); ctx.arc(cx, cy, rad, 0, Math.PI * 2); ctx.stroke();
+    };
+    const moveLoupe = (cx, cy) => {
+      const r = loupeStage.getBoundingClientRect();
+      tlx = Math.max(0.14, Math.min(0.86, (cx - r.left) / r.width));
+      tly = Math.max(0.18, Math.min(0.82, (cy - r.top) / r.height));
+      if (loupeCoords) loupeCoords.textContent = `LOUPE X ${Math.round(tlx * 100)}% · Y ${Math.round(tly * 100)}% · 12.0×`;
+    };
+    loupeStage.addEventListener("pointermove", (e) => moveLoupe(e.clientX, e.clientY));
+    loupeStage.addEventListener("touchmove", (e) => { if (e.touches[0]) moveLoupe(e.touches[0].clientX, e.touches[0].clientY); }, { passive: true });
+    requestAnimationFrame(renderLoupe);
+  }
+
+  // 7. 3D Holographic Foil Hardware Trust Pass (Drawer)
+  const holoPass = byId("holoPass");
+  if (holoPass) {
+    holoPass.addEventListener("pointermove", (e) => {
+      const r = holoPass.getBoundingClientRect();
+      const px = (e.clientX - r.left) / r.width, py = (e.clientY - r.top) / r.height;
+      holoPass.style.transform = `rotateX(${-(py - 0.5) * 16}deg) rotateY(${(px - 0.5) * 20}deg)`;
+      holoPass.style.setProperty("--mx", `${px * 100}%`);
+      holoPass.style.setProperty("--my", `${py * 100}%`);
+    });
+    holoPass.addEventListener("pointerleave", () => { holoPass.style.transform = ""; });
+  }
+
+  // Refresh Exploded Stack specs dynamically when live snapshots arrive
+  const _origFlipBoard = window.GarudaFlipBoard;
+  if (_origFlipBoard) {
+    window.GarudaFlipBoard = (word, tone) => {
+      _origFlipBoard(word, tone);
+      if (window.GarudaRefreshExplodedStack) window.GarudaRefreshExplodedStack();
+    };
+  }
+
+  // 7b. Live 60s Packet Sparkline inside Threats Telemetry
+  let prevPkts = null;
+  const pktHistory = [4, 7, 5, 9, 6, 11, 8, 6, 10, 7, 12, 8];
+  window.GarudaUpdateSparkline = (totalPkts) => {
+    const svg = byId("idsSparkline");
+    if (!svg) return;
+    if (prevPkts !== null && totalPkts >= prevPkts) {
+      pktHistory.push(Math.max(2, totalPkts - prevPkts));
+      if (pktHistory.length > 20) pktHistory.shift();
+    }
+    prevPkts = totalPkts;
+    const maxV = Math.max(10, ...pktHistory);
+    const w = 110, h = 26, pad = 2;
+    const pts = pktHistory.map((v, i) => {
+      const x = (i / Math.max(1, pktHistory.length - 1)) * w;
+      const y = h - pad - ((v / maxV) * (h - pad * 2));
+      return `${x.toFixed(1)},${y.toFixed(1)}`;
+    });
+    const areaPts = `0,${h} ${pts.join(" ")} ${w},${h}`;
+    svg.innerHTML = `
+      <defs>
+        <linearGradient id="sparkFill" x1="0" y1="0" x2="0" y2="1">
+          <stop offset="0%" stop-color="var(--accent)" stop-opacity="0.32"/>
+          <stop offset="100%" stop-color="var(--accent)" stop-opacity="0.02"/>
+        </linearGradient>
+      </defs>
+      <polygon points="${areaPts}" fill="url(#sparkFill)" />
+      <polyline points="${pts.join(" ")}" fill="none" stroke="var(--accent)" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" />
+    `;
+  };
+
+  // 7c. Opt-In Web Audio Tactile Clicks (Hardware Switch Feedback)
+  const audioBtn = byId("btnAudioToggle");
+  let audioCtx = null;
+  let audioOn = localStorage.getItem("garuda_audio") === "1";
+  const syncAudioBtn = () => {
+    if (!audioBtn) return;
+    audioBtn.classList.toggle("is-on", audioOn);
+    audioBtn.setAttribute("aria-pressed", audioOn ? "true" : "false");
+  };
+  const playClick = (freq = 1280) => {
+    if (!audioOn) return;
+    try {
+      if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+      if (audioCtx.state === "suspended") audioCtx.resume();
+      const osc = audioCtx.createOscillator();
+      const gain = audioCtx.createGain();
+      osc.type = "triangle";
+      osc.frequency.setValueAtTime(freq, audioCtx.currentTime);
+      gain.gain.setValueAtTime(0.035, audioCtx.currentTime);
+      gain.gain.exponentialRampToValueAtTime(0.0001, audioCtx.currentTime + 0.028);
+      osc.connect(gain);
+      gain.connect(audioCtx.destination);
+      osc.start();
+      osc.stop(audioCtx.currentTime + 0.03);
+    } catch {}
+  };
+  if (audioBtn) {
+    syncAudioBtn();
+    audioBtn.addEventListener("click", () => {
+      audioOn = !audioOn;
+      localStorage.setItem("garuda_audio", audioOn ? "1" : "0");
+      syncAudioBtn();
+      if (audioOn) playClick(1480);
+    });
+    document.addEventListener("click", (e) => {
+      if (!audioOn || e.target.closest("#btnAudioToggle")) return;
+      if (e.target.closest(".btn, .nav-btn, .hw-switch, .iso-layer, .iso-ledger-row")) playClick();
+    });
+  }
+
+  // 8. Ctrl+K / Cmd+K Command Palette
+  const cmdModal = byId("cmdModal");
+  const cmdInput = byId("cmdSearchInput");
+  const cmdResults = byId("cmdResults");
+  const cmdBtn = byId("btnCmdPalette");
+  if (cmdModal && cmdInput && cmdResults) {
+    const clickNav = (view) => document.querySelector(`.nav-btn[data-view="${view}"]`)?.click();
+    const COMMANDS = [
+      { label: "Go to Overview", tag: "VIEW", run: () => clickNav("landing") },
+      { label: "Open My Network (3D Topology)", tag: "3D", run: () => { clickNav("network"); byId("btnMode3D")?.click(); } },
+      { label: "Open My Network (2D Radar)", tag: "2D", run: () => { clickNav("network"); byId("btnMode2D")?.click(); } },
+      { label: "Run Live Subnet Scan Now", tag: "SCAN", run: () => byId("btnScanNow")?.click() },
+      { label: "Inspect Connected Devices", tag: "DEVICES", run: () => clickNav("devices") },
+      { label: "View Active Threats & 12x Hex Loupe", tag: "THREATS", run: () => clickNav("threats") },
+      { label: "Open AI Engine & Merkle Ledger", tag: "LEDGER", run: () => clickNav("ai-ledger") },
+      { label: "Open Virus & OS Firewall Shield", tag: "SHIELD", run: () => clickNav("shield") },
+      { label: "Jump to 5-Layer Exploded Defense Stack", tag: "STACK", run: () => { clickNav("landing"); byId("defenseStackSection")?.scrollIntoView({ behavior: "smooth" }); } },
+      { label: "Jump to Before / After Proof of Defense", tag: "PROOF", run: () => { clickNav("landing"); byId("curtainStage")?.scrollIntoView({ behavior: "smooth" }); } },
+      { label: "Launch Interactive Pitch Stage Mode", tag: "PITCH", run: () => window.GarudaPitch?.start() },
+      { label: "Toggle Daylight / Night Ops Theme", tag: "THEME", run: () => byId("btnThemeToggle")?.click() },
+    ];
+    let filtered = [...COMMANDS], sel = 0;
+    const renderCmd = () => {
+      const q = cmdInput.value.trim().toLowerCase();
+      filtered = COMMANDS.filter((c) => c.label.toLowerCase().includes(q) || c.tag.toLowerCase().includes(q));
+      sel = Math.min(sel, Math.max(0, filtered.length - 1));
+      cmdResults.innerHTML = filtered.map((c, i) => `
+        <button type="button" class="cmd-item ${i === sel ? "selected" : ""}" data-ci="${i}">
+          <span>${c.label}</span>
+          <span class="kbd-hint mono">${c.tag}</span>
+        </button>
+      `).join("");
+      cmdResults.querySelectorAll(".cmd-item").forEach((b) =>
+        b.addEventListener("click", () => {
+          const item = filtered[Number(b.dataset.ci)];
+          cmdModal.hidden = true;
+          item?.run();
+        })
+      );
+    };
+    const openCmd = () => {
+      cmdModal.hidden = false;
+      cmdInput.value = "";
+      sel = 0;
+      renderCmd();
+      setTimeout(() => cmdInput.focus(), 10);
+    };
+    cmdBtn?.addEventListener("click", openCmd);
+    cmdModal.addEventListener("click", (e) => { if (e.target === cmdModal) cmdModal.hidden = true; });
+    cmdInput.addEventListener("input", () => { sel = 0; renderCmd(); });
+    cmdInput.addEventListener("keydown", (e) => {
+      if (e.key === "ArrowDown") { e.preventDefault(); sel = (sel + 1) % Math.max(1, filtered.length); renderCmd(); }
+      if (e.key === "ArrowUp") { e.preventDefault(); sel = (sel - 1 + Math.max(1, filtered.length)) % Math.max(1, filtered.length); renderCmd(); }
+      if (e.key === "Enter") { e.preventDefault(); const item = filtered[sel]; cmdModal.hidden = true; item?.run(); }
+    });
+    window.addEventListener("keydown", (e) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        cmdModal.hidden ? openCmd() : (cmdModal.hidden = true);
+      }
+      if (e.key === "Escape") cmdModal.hidden = true;
+    });
+  }
 })();

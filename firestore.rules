@@ -1,0 +1,246 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Pillar 0: Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // ==================== PRIMITIVES ====================
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isVerified() && request.auth.uid == userId;
+    }
+
+    function isAdmin() {
+      return isVerified() && (
+        request.auth.token.email == 'dhruvasai1706@gmail.com' ||
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSha256Hex(val) {
+      return val is string && val.size() == 64 && val.matches('^[a-f0-9]{64}$');
+    }
+
+    function isMacAddress(val) {
+      return val is string && val.size() == 17 && val.matches('^([0-9A-F]{2}:){5}[0-9A-F]{2}$');
+    }
+
+    // ==================== VALIDATION BLUEPRINTS ====================
+    function isValidUserProfile(data, userId) {
+      return data.keys().hasAll(['uid', 'email', 'displayName', 'role', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'email', 'displayName', 'role', 'createdAt', 'updatedAt'])
+        && isValidId(data.uid)
+        && data.uid == userId
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 254
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 120
+        && data.role is string && data.role in ['viewer', 'analyst', 'admin']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAdminMarker(data, userId) {
+      return data.keys().hasAll(['uid', 'email', 'grantedAt'])
+        && data.keys().hasOnly(['uid', 'email', 'grantedAt'])
+        && isValidId(data.uid)
+        && data.uid == userId
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 254
+        && data.grantedAt is timestamp;
+    }
+
+    function isValidBlockedIpsList(ips) {
+      return ips is list
+        && ips.size() <= 50
+        && (ips.size() == 0 || (ips[0] is string && ips[0].size() >= 7 && ips[0].size() <= 45));
+    }
+
+    function isValidSecuritySnapshot(data, userId) {
+      return data.keys().hasAll(['ownerId', 'ssid', 'safetyScore', 'merkleRoot', 'totalBlocks', 'blockedIps', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'ssid', 'safetyScore', 'merkleRoot', 'totalBlocks', 'blockedIps', 'createdAt', 'updatedAt'])
+        && isValidId(data.ownerId)
+        && data.ownerId == userId
+        && data.ssid is string && data.ssid.size() >= 1 && data.ssid.size() <= 128
+        && data.safetyScore is number && data.safetyScore >= 0 && data.safetyScore <= 100
+        && isSha256Hex(data.merkleRoot)
+        && data.totalBlocks is number && data.totalBlocks >= 0 && data.totalBlocks <= 1000000
+        && isValidBlockedIpsList(data.blockedIps)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidLedgerAttestation(data, userId) {
+      return data.keys().hasAll(['ownerId', 'blockIndex', 'eventType', 'summary', 'blockHash', 'merkleRoot', 'signatureAlg', 'createdAt'])
+        && data.keys().hasOnly(['ownerId', 'blockIndex', 'eventType', 'summary', 'blockHash', 'merkleRoot', 'signatureAlg', 'createdAt'])
+        && isValidId(data.ownerId)
+        && data.ownerId == userId
+        && data.blockIndex is number && data.blockIndex >= 0 && data.blockIndex <= 1000000
+        && data.eventType is string && data.eventType.size() >= 1 && data.eventType.size() <= 64
+        && data.summary is string && data.summary.size() >= 1 && data.summary.size() <= 250
+        && isSha256Hex(data.blockHash)
+        && isSha256Hex(data.merkleRoot)
+        && data.signatureAlg is string && data.signatureAlg.size() >= 1 && data.signatureAlg.size() <= 32
+        && data.createdAt is timestamp;
+    }
+
+    function isValidTrustedDevice(data, userId) {
+      return data.keys().hasAll(['ownerId', 'mac', 'ip', 'displayName', 'vendor', 'isSafe', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'mac', 'ip', 'displayName', 'vendor', 'isSafe', 'createdAt', 'updatedAt'])
+        && isValidId(data.ownerId)
+        && data.ownerId == userId
+        && isMacAddress(data.mac)
+        && data.ip is string && data.ip.size() >= 7 && data.ip.size() <= 45
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 120
+        && data.vendor is string && data.vendor.size() >= 1 && data.vendor.size() <= 120
+        && data.isSafe is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // ==================== COLLECTIONS ====================
+
+    // 1. Private User Profiles (Strict PII isolation)
+    match /users/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isAdmin();
+
+      allow create: if isVerified()
+        && isValidId(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && (
+          (isOwner(userId) && incoming().email == request.auth.token.email && incoming().role == 'viewer')
+          || isAdmin()
+        );
+
+      allow update: if isVerified()
+        && isValidId(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          (isOwner(userId)
+            && incoming().role == existing().role
+            && incoming().email == existing().email
+            && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'updatedAt']))
+          || (isAdmin()
+            && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'role', 'updatedAt']))
+        );
+
+      allow delete: if isValidId(userId) && isAdmin();
+    }
+
+    // 2. Trusted Admins Lookup Collection
+    match /admins/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isAdmin();
+
+      allow create: if isVerified()
+        && isValidId(userId)
+        && isValidAdminMarker(incoming(), userId)
+        && incoming().grantedAt == request.time
+        && isAdmin();
+
+      allow update: if false;
+      allow delete: if isValidId(userId) && isAdmin();
+    }
+
+    // 3. Operator Workspaces & Subcollections
+    match /workspaces/{userId} {
+      allow read, write: if false;
+
+      match /snapshots/{snapshotId} {
+        allow get: if isValidId(userId) && isValidId(snapshotId) && (isOwner(userId) || isAdmin());
+        allow list: if isVerified() && ((userId == request.auth.uid && resource.data.ownerId == request.auth.uid) || isAdmin());
+
+        allow create: if isVerified()
+          && isValidId(userId)
+          && isValidId(snapshotId)
+          && isValidSecuritySnapshot(incoming(), userId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && (isOwner(userId) || isAdmin());
+
+        allow update: if isVerified()
+          && isValidId(userId)
+          && isValidId(snapshotId)
+          && isValidSecuritySnapshot(incoming(), userId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (
+            (isOwner(userId) && incoming().diff(existing()).affectedKeys().hasOnly(['ssid', 'safetyScore', 'merkleRoot', 'totalBlocks', 'blockedIps', 'updatedAt']))
+            || (isAdmin() && incoming().diff(existing()).affectedKeys().hasOnly(['ssid', 'safetyScore', 'merkleRoot', 'totalBlocks', 'blockedIps', 'updatedAt']))
+          );
+
+        allow delete: if isValidId(userId) && isValidId(snapshotId) && (isOwner(userId) || isAdmin());
+      }
+
+      match /attestations/{blockId} {
+        allow get: if isValidId(userId) && isValidId(blockId) && (isOwner(userId) || isAdmin());
+        allow list: if isVerified() && ((userId == request.auth.uid && resource.data.ownerId == request.auth.uid) || isAdmin());
+
+        allow create: if isVerified()
+          && isValidId(userId)
+          && isValidId(blockId)
+          && isValidLedgerAttestation(incoming(), userId)
+          && incoming().createdAt == request.time
+          && (isOwner(userId) || isAdmin());
+
+        // Immutable forensic records: cannot be altered or deleted once sealed
+        allow update: if false;
+        allow delete: if false;
+      }
+
+      match /devices/{deviceId} {
+        allow get: if isValidId(userId) && isValidId(deviceId) && (isOwner(userId) || isAdmin());
+        allow list: if isVerified() && ((userId == request.auth.uid && resource.data.ownerId == request.auth.uid) || isAdmin());
+
+        allow create: if isVerified()
+          && isValidId(userId)
+          && isValidId(deviceId)
+          && isValidTrustedDevice(incoming(), userId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && (isOwner(userId) || isAdmin());
+
+        allow update: if isVerified()
+          && isValidId(userId)
+          && isValidId(deviceId)
+          && isValidTrustedDevice(incoming(), userId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().mac == existing().mac
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (
+            (isOwner(userId) && incoming().diff(existing()).affectedKeys().hasOnly(['ip', 'displayName', 'vendor', 'isSafe', 'updatedAt']))
+            || (isAdmin() && incoming().diff(existing()).affectedKeys().hasOnly(['ip', 'displayName', 'vendor', 'isSafe', 'updatedAt']))
+          );
+
+        allow delete: if isValidId(userId) && isValidId(deviceId) && (isOwner(userId) || isAdmin());
+      }
+    }
+  }
+}

@@ -13,21 +13,27 @@ jobs:
       - name: Checkout Repository
         uses: actions/checkout@v4
 
+      - name: Set up Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: "npm"
+
+      - name: Install Node Dependencies
+        run: npm ci
+
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-          cache: "pip"
 
-      - name: Install Dependencies
+      - name: Install PyInstaller
         run: |
           python -m pip install --upgrade pip
-          pip install -r requirements.txt
           pip install pyinstaller
 
-      - name: Compile GARUDA.exe
-        run: |
-          python build_exe.py
+      - name: Compile GARUDA.exe (v10 TypeScript Zenith Engine)
+        run: python build_exe.py
 
       - name: Upload GARUDA.exe Artifact
         uses: actions/upload-artifact@v4
@@ -42,10 +48,10 @@ jobs:
       - name: Checkout Repository
         uses: actions/checkout@v4
 
-      - name: Set up Node.js
+      - name: Set up Node.js 22
         uses: actions/setup-node@v4
         with:
-          node-version: "20"
+          node-version: "22"
 
       - name: Set up Java JDK
         uses: actions/setup-java@v4
@@ -56,13 +62,25 @@ jobs:
       - name: Set up Android SDK
         uses: android-actions/setup-android@v3
 
-      - name: Install Capacitor & Dependencies
+      - name: Prepare Web Assets & Capacitor Android Project
         run: |
-          npm install @capacitor/core @capacitor/cli @capacitor/android
-          npx cap init "GARUDA" "com.garuda.guardian" --web-dir "frontend"
+          node scripts/prep-android-web.mjs
+          npm install --no-save @capacitor/core@^6.0.0 @capacitor/cli@^6.0.0 @capacitor/android@^6.0.0
           npx cap add android
+          python3 -c '
+          from pathlib import Path
+          mf = Path("android/app/src/main/AndroidManifest.xml")
+          txt = mf.read_text()
+          if "usesCleartextTraffic" not in txt:
+              txt = txt.replace("<application", "<application\n        android:usesCleartextTraffic=\"true\"")
+          for perm in ["android.permission.INTERNET", "android.permission.ACCESS_NETWORK_STATE", "android.permission.ACCESS_WIFI_STATE"]:
+              if perm not in txt:
+                  txt = txt.replace("<application", f"    <uses-permission android:name=\"{perm}\" />\n    <application")
+          mf.write_text(txt)
+          '
+          npx cap sync android
 
-      - name: Build Android Release APK
+      - name: Build Android Debug APK
         run: |
           cd android
           chmod +x gradlew

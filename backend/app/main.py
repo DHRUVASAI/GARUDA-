@@ -41,6 +41,7 @@ from .services.firewall_manager import enforce_block_ip, enforce_lockdown_mode
 from .services.ids_engine import pin_static_gateway_arp
 from .services.malware_scanner import run_host_malware_scan, sync_abusech_threat_feed
 from .services.ml_engine import analyze_domain_dga, ml_engine
+from .services.mitre_2026_engine import get_mitre_2026_catalog, inspect_telemetry_payload
 from .services.monitor import _get_or_create_settings, _serialize_device, _serialize_settings, monitor
 from .services.notifier import ws_manager
 from .services.oui_db import sync_ieee_oui_database
@@ -407,6 +408,20 @@ async def resolve_alert(alert_id: int, db: Session = Depends(get_db)):
     return {"ok": True, "snapshot": snap}
 
 
+@app.get("/api/threats/catalog")
+def threats_catalog():
+    """Return the full 26-vector MITRE ATT&CK 2026 threat catalog."""
+    return get_mitre_2026_catalog()
+
+
+@app.post("/api/threats/inspect")
+def threats_inspect(body: dict):
+    """Inspect any network, web, cloud, or AI telemetry payload against the 26-vector MITRE 2026 ruleset."""
+    payload = str(body.get("payload", ""))
+    source_ip = str(body.get("source_ip", "0.0.0.0"))
+    return inspect_telemetry_payload(payload=payload, source_ip=source_ip)
+
+
 @app.post("/api/alerts/resolve-all")
 async def resolve_all_alerts(db: Session = Depends(get_db)):
     db.query(Alert).filter(Alert.resolved == False).update({Alert.resolved: True}, synchronize_session=False)  # noqa: E712
@@ -414,6 +429,20 @@ async def resolve_all_alerts(db: Session = Depends(get_db)):
     snap = monitor.get_snapshot(db)
     await ws_manager.broadcast("snapshot", snap)
     return {"ok": True, "snapshot": snap}
+
+
+@app.get("/api/threats/catalog")
+def threats_catalog():
+    """Return the full 26-vector MITRE ATT&CK 2026 threat catalog."""
+    return get_mitre_2026_catalog()
+
+
+@app.post("/api/threats/inspect")
+def threats_inspect(body: dict):
+    """Inspect any network, web, cloud, or AI telemetry payload against the 26-vector MITRE 2026 ruleset."""
+    payload = str(body.get("payload", ""))
+    source_ip = str(body.get("source_ip", "0.0.0.0"))
+    return inspect_telemetry_payload(payload=payload, source_ip=source_ip)
 
 
 @app.get("/api/settings", response_model=AlertSettingsOut)

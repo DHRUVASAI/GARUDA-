@@ -4,13 +4,13 @@
 a = Analysis(
     ['C:/Users/dhruv/Downloads/GARUDA--main/GARUDA--main/desktop_launcher.py'],
     pathex=[],
-    binaries=[],
-    datas=[('C:/Users/dhruv/Downloads/GARUDA--main/GARUDA--main/frontend', 'frontend'), ('C:/Users/dhruv/Downloads/GARUDA--main/GARUDA--main/rules', 'rules')],
-    hiddenimports=['uvicorn', 'uvicorn.logging', 'uvicorn.loops', 'uvicorn.loops.auto', 'uvicorn.protocols', 'uvicorn.protocols.http', 'uvicorn.protocols.http.auto', 'uvicorn.protocols.websockets', 'uvicorn.protocols.websockets.auto', 'uvicorn.lifespan', 'uvicorn.lifespan.on', 'scapy', 'scapy.layers.l2', 'scapy.layers.inet', 'scapy.layers.dhcp', 'sqlalchemy.dialects.sqlite', 'backend.app.main', 'backend.app.routers.admin_and_doctor'],
+    binaries=[('C:/Program Files/nodejs/node.EXE', 'runtime')],
+    datas=[('C:/Users/dhruv/Downloads/GARUDA--main/GARUDA--main/dist/server.cjs', 'dist'), ('C:/Users/dhruv/Downloads/GARUDA--main/GARUDA--main/frontend', 'frontend'), ('C:/Users/dhruv/Downloads/GARUDA--main/GARUDA--main/public', 'public'), ('C:/Users/dhruv/Downloads/GARUDA--main/GARUDA--main/rules', 'rules'), ('C:/Users/dhruv/Downloads/GARUDA--main/GARUDA--main/data/ieee_oui_cache.json', 'seed_data')],
+    hiddenimports=[],
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
-    excludes=['torch', 'torchvision', 'torchaudio', 'scipy', 'pytest', 'matplotlib', 'IPython', 'PIL'],
+    excludes=['torch', 'torchvision', 'torchaudio', 'scipy', 'pytest', 'matplotlib', 'IPython', 'PIL', 'uvicorn', 'fastapi', 'scapy', 'sqlalchemy'],
     noarchive=False,
     optimize=0,
 )

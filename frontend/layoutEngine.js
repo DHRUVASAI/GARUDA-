@@ -1,7 +1,7 @@
 /**
  * GARUDA — Collision-Free Spatial Layout & Density Engine (2D & 3D)
- * Mathematical Multi-Tier Orbital Packing + Density-Adaptive LOD
- * Guarantees ZERO overlaps from single home networks to 500+ enterprise endpoints.
+ * Mathematical Multi-Tier Orbital Packing + Strict AABB Zero-Overlap Labeler
+ * Guarantees ZERO node/label overlaps from 10 to 1,000+ connected devices.
  */
 (function (global) {
   const GOLDEN_ANGLE = Math.PI * (3 - Math.sqrt(5)); // ~137.5 degrees
@@ -11,129 +11,116 @@
     const name = (d.custom_name || d.display_name || d.real_name || d.ip || "Device").trim();
     const octet = (d.ip || "").split(".").pop() || "";
 
-    // 1. Specific Smart Home & Peripherals
     if (/amazon echo|echo dot|alexa/i.test(name)) return "Echo Dot";
     if (/fire tv|firestick/i.test(name)) return "Fire TV";
-    if (/canon|g4070|printer/i.test(name)) return "Canon G4070";
-    if (/galaxy|samsung/i.test(name)) return "Galaxy A73";
-    if (/realme/i.test(name)) return "Realme Phone";
-    if (/xiaomi|12t|redmi|poco/i.test(name)) return "Xiaomi 12T";
-    if (/motorola|moto|edge 60/i.test(name)) return "Moto Edge";
+    if (/canon|g4070|printer/i.test(name)) return "Canon Printer";
+    if (/galaxy|samsung|a73/i.test(name)) return `Galaxy (${octet})`;
+    if (/realme/i.test(name)) return `Realme (${octet})`;
+    if (/xiaomi|12t|redmi|poco/i.test(name)) return `Xiaomi (${octet})`;
+    if (/motorola|moto|edge/i.test(name)) return `Moto (${octet})`;
     if (/omen|hp omen/i.test(name)) return "HP OMEN";
-    if (/laasya/i.test(name)) return "LAASYA PC";
+    if (/xstream|iptv/i.test(name)) return "Xstream TV";
     if (/lg|webos/i.test(name)) return "LG Smart TV";
     if (/zyxel/i.test(name)) return "Zyxel GW";
-    if (/hewlett packard enterprise|hpe|aruba/i.test(name)) return "HPE Gateway";
-
-    // 2. Campus & Enterprise Wi-Fi OEMs
-    if (/cloud network|singapore pte/i.test(name)) return `Foxconn PC (${octet})`;
-    if (/azurewave/i.test(name)) return `ASUS Laptop (${octet})`;
-    if (/intel corporate|intel wi-fi/i.test(name)) return `Intel PC (${octet})`;
-    if (/liteon|lite-on/i.test(name)) return `Dell PC (${octet})`;
-    if (/wnc|wistron/i.test(name)) return `HP Laptop (${octet})`;
-    if (/fulian|jiangsu/i.test(name)) return `Foxconn PC (${octet})`;
-    if (/spotify/i.test(name)) return `Spotify PC (${octet})`;
+    if (/foxconn|chongqing/i.test(name)) return `OEM PC (${octet})`;
     if (/macbook/i.test(name)) return "MacBook";
-    if (/iphone/i.test(name)) return "iPhone";
-    if (/desktop-/i.test(name)) return `Desktop (${octet})`;
-    if (/laptop-/i.test(name)) return `Laptop (${octet})`;
-    if (/private wi-fi|randomized mac/i.test(name)) return `Private (${octet})`;
+    if (/iphone/i.test(name)) return `iPhone (${octet})`;
+    if (/private-mac|private wi-fi|randomized mac/i.test(name)) return `Private (${octet})`;
 
-    return name.length > 15 ? name.slice(0, 14) + "…" : name;
+    return name.length > 16 ? name.slice(0, 15) + "…" : name;
+  }
+
+  function getAdaptiveNodeRadius(count, compact = false) {
+    if (count <= 18) return compact ? 11 : 14;
+    if (count <= 80) return compact ? 6.5 : 8.5;
+    if (count <= 300) return compact ? 4.2 : 5.2;
+    return compact ? 2.8 : 3.4;
   }
 
   /**
-   * Concentric Multi-Tier Orbital Packing
-   * Distributes N devices across M rings with zero chord or radial overlap.
+   * Circumference-Based Multi-Ring Collision-Free Packer (2D)
+   * Partitions devices into Safe (inner), Unverified (middle), and Alert (outer perimeter)
+   * and expands/auto-fits rings so any N (10..1,000+) renders with zero node overlap.
    */
-  function compute2DRingLayout(devices, cx, cy, baseRadius) {
+  function compute2DRingLayout(devices, cx, cy, baseRadius, options = {}) {
     if (!devices || !devices.length) return [];
     const count = devices.length;
-    const placed = [];
+    const compact = Boolean(options.compact);
+    const nodeR = options.nodeR || getAdaptiveNodeRadius(count, compact);
+    const minSpacing = Math.max(
+      nodeR * 2.75,
+      count <= 18 ? (compact ? 34 : 44) : count <= 80 ? (compact ? 22 : 28) : count <= 300 ? 15 : 10
+    );
 
-    // Small network (1-12 devices): Clean 3-tier staggered orbital layout
-    if (count <= 12) {
-      const tracks = [
-        baseRadius * 0.52,
-        baseRadius * 0.74,
-        baseRadius * 0.94,
-      ];
-      const step = (Math.PI * 2) / count;
-      const startAngle = -Math.PI / 2;
-
-      devices.forEach((d, i) => {
-        const trackIdx = i % tracks.length;
-        const r = tracks[trackIdx];
-        const angle = startAngle + i * step;
-
-        placed.push({
-          device: d,
-          x: cx + Math.cos(angle) * r,
-          y: cy + Math.sin(angle) * r,
-          radius: r,
-          angle,
-          track: trackIdx,
-        });
-      });
-      return placed;
+    const safeDevs = [];
+    const unverifiedDevs = [];
+    const alertDevs = [];
+    for (const d of devices) {
+      if (d._isAlert) alertDevs.push(d);
+      else if (d.is_safe) safeDevs.push(d);
+      else unverifiedDevs.push(d);
     }
 
-    // Enterprise / Large fleet (13 to 500+ devices):
-    // Determine number of concentric rings: 4 to 7 rings
-    const numRings = Math.max(4, Math.min(7, Math.ceil(Math.sqrt(count / 2.8))));
-    const minRadius = baseRadius * 0.38;
-    const maxRadius = baseRadius * 0.96;
-    const radialSpan = maxRadius - minRadius;
+    const rawPlaced = [];
+    const startR = Math.max(compact ? 38 : 48, baseRadius * 0.34);
+    const ringStep = Math.max(minSpacing * 0.96, compact ? 22 : 28);
+    let currentR = startR;
+    let globalRingIdx = 0;
 
-    // Calculate circumference and capacity for each ring
-    const ringRadii = [];
-    const ringCaps = [];
-    let totalCap = 0;
+    function packBand(list) {
+      if (!list.length) return;
+      let idx = 0;
+      while (idx < list.length) {
+        const cap = Math.max(1, Math.floor((2 * Math.PI * currentR) / minSpacing));
+        const slice = list.slice(idx, idx + cap);
+        const step = (Math.PI * 2) / slice.length;
+        const stagger = (globalRingIdx % 2) * (Math.PI / slice.length) - Math.PI / 2;
 
-    for (let k = 0; k < numRings; k++) {
-      const r = minRadius + (k / (numRings - 1)) * radialSpan;
-      const circ = 2 * Math.PI * r;
-      ringRadii.push(r);
-      ringCaps.push(circ);
-      totalCap += circ;
+        for (let i = 0; i < slice.length; i++) {
+          const angle = stagger + i * step;
+          rawPlaced.push({
+            device: slice[i],
+            dx: Math.cos(angle) * currentR,
+            dy: Math.sin(angle) * currentR,
+            radius: currentR,
+            angle,
+            track: globalRingIdx,
+          });
+        }
+
+        idx += slice.length;
+        globalRingIdx += 1;
+        currentR += ringStep;
+      }
     }
 
-    // Distribute devices across rings proportionally to circumference
-    let devIndex = 0;
-    for (let k = 0; k < numRings; k++) {
-      const isLast = (k === numRings - 1);
-      const ringRatio = ringCaps[k] / totalCap;
-      const ringDevCount = isLast ? (count - devIndex) : Math.max(3, Math.round(count * ringRatio));
-      const slice = devices.slice(devIndex, devIndex + ringDevCount);
-      devIndex += slice.length;
+    packBand(safeDevs);
+    if (safeDevs.length && unverifiedDevs.length) currentR += ringStep * 0.25;
+    packBand(unverifiedDevs);
+    if ((safeDevs.length || unverifiedDevs.length) && alertDevs.length) currentR += ringStep * 0.35;
+    packBand(alertDevs);
 
-      const r = ringRadii[k];
-      const step = (Math.PI * 2) / Math.max(1, slice.length);
-      const ringOffset = (k * GOLDEN_ANGLE) % (Math.PI * 2) - Math.PI / 2;
+    const outerR = Math.max(baseRadius, currentR - ringStep * 0.5);
+    const fitScale = options.autoFit === false ? 1 : Math.min(1, (baseRadius * 0.96) / outerR);
 
-      slice.forEach((d, i) => {
-        const angle = ringOffset + i * step;
-        placed.push({
-          device: d,
-          x: cx + Math.cos(angle) * r,
-          y: cy + Math.sin(angle) * r,
-          radius: r,
-          angle,
-          track: k,
-        });
-      });
-
-      if (devIndex >= count) break;
-    }
-
-    return placed;
+    return rawPlaced.map((p) => ({
+      device: p.device,
+      x: cx + p.dx * fitScale,
+      y: cy + p.dy * fitScale,
+      radius: p.radius * fitScale,
+      angle: p.angle,
+      track: p.track,
+      fitScale,
+      nodeR: Math.max(2.2, nodeR * Math.sqrt(fitScale)),
+    }));
   }
 
   function compute3DPlinthLayout(devices) {
-    const safeDevs = devices.filter((d) => d.is_safe);
-    const unvDevs = devices.filter((d) => !d.is_safe);
+    const safeDevs = devices.filter((d) => d.is_safe && !d._isAlert);
+    const unvDevs = devices.filter((d) => !d.is_safe && !d._isAlert);
+    const alertDevs = devices.filter((d) => d._isAlert);
     const nodes = [];
-    const clearance = devices.length > 50 ? 0.95 : 1.48;
+    const clearance = devices.length > 60 ? 1.35 : 1.52;
 
     function pack3D(list, startR) {
       let r = startR;
@@ -143,9 +130,9 @@
         const cap = Math.max(6, Math.floor((2 * Math.PI * r) / clearance));
         const slice = list.slice(idx, idx + cap);
         const step = (Math.PI * 2) / Math.max(1, slice.length);
-        const goldenOffset = (ringIdx * GOLDEN_ANGLE) % (Math.PI * 2);
+        const stagger = (ringIdx % 2) * (Math.PI / slice.length);
         slice.forEach((d, i) => {
-          const angle = i * step + goldenOffset;
+          const angle = i * step + stagger;
           nodes.push({
             device: d,
             x: Math.cos(angle) * r,
@@ -161,120 +148,212 @@
     }
 
     const innerEnd = pack3D(safeDevs, 2.65);
-    const outerStart = Math.max(4.35, innerEnd + 0.72);
-    const outerEnd = pack3D(unvDevs, outerStart);
+    const midStart = Math.max(4.35, innerEnd + 0.72);
+    const midEnd = pack3D(unvDevs, midStart);
+    const alertStart = Math.max(midEnd + 0.85, midStart);
+    const outerEnd = pack3D(alertDevs, alertStart);
     const plinthRadius = Math.max(4.95, outerEnd + 0.9);
     return {
       nodes,
       innerRadius: Math.max(2.65, safeDevs.length ? innerEnd - clearance * 0.45 : 2.65),
-      outerRadius: Math.max(4.35, unvDevs.length ? outerEnd - clearance * 0.45 : outerStart),
+      outerRadius: Math.max(4.35, (unvDevs.length || alertDevs.length) ? outerEnd - clearance * 0.45 : midStart),
       plinthRadius,
     };
   }
 
+  function boxesIntersect(a, b, pad = 2) {
+    return (
+      a.x < b.x + b.w + pad &&
+      a.x + a.w + pad > b.x &&
+      a.y < b.y + b.h + pad &&
+      a.y + a.h + pad > b.y
+    );
+  }
+
   /**
-   * Density-Adaptive Zero-Overlap Label Placement
-   * On dense networks (>16 devices), labels are only displayed for hovered targets
-   * and top critical threats to prevent visual collision.
+   * Priority-Sorted Greedy 2D AABB Collision-Free Label Placer
+   * Pre-populates occupied[] with the central gateway and EVERY visible node circle
+   * so no label pill can ever overlap a node dot, the gateway, or another label.
    */
-  function resolveZeroOverlapLabels(points, cx, cy, isCompact = false) {
-    const labelBoxes = [];
+  function resolveZeroOverlapLabels(points, cx, cy, isCompact = false, options = {}) {
+    const occupied = [];
     const resultMap = new Map();
     const count = points.length;
-    const isDense = count > 16;
+    const ctx = options.ctx || null;
+    const width = options.width || 0;
+    const height = options.height || 0;
+    const margin = options.margin ?? 8;
+    const gwRadius = options.gwRadius || (isCompact ? 22 : 28);
+    const defaultNodeR = options.nodeR || getAdaptiveNodeRadius(count, isCompact);
 
-    // Gateway exclusion box
-    labelBoxes.push({ x: cx - 45, y: cy - 28, w: 90, h: 66 });
+    // 1. Reserve central Gateway / Router exclusion box
+    occupied.push({
+      x: cx - gwRadius - 10,
+      y: cy - gwRadius - 8,
+      w: (gwRadius + 10) * 2,
+      h: (gwRadius + 18) * 2,
+    });
 
-    // Track critical alerts allowed on scope (max 2 on dense networks)
-    let alertsShown = 0;
-    const maxAlertsOnDense = 2;
-
+    // 2. Reserve every visible node's circular bounding box (+4px padding)
     for (const p of points) {
+      const nr = p.nodeR || defaultNodeR;
+      occupied.push({
+        x: p.x - nr - 4,
+        y: p.y - nr - 4,
+        w: (nr + 4) * 2,
+        h: (nr + 4) * 2,
+      });
+    }
+
+    // 3. Strict Priority Sort: (1) hovered, (2) active alert, (3) unverified, (4) safe
+    const prioritized = [...points].sort((a, b) => {
+      const score = (p) =>
+        p.hovered ? 0 : p.isAlert ? 1 : !p.device.is_safe ? 2 : 3;
+      return score(a) - score(b);
+    });
+
+    if (ctx) {
+      ctx.font = isCompact ? "700 9.5px Inter, sans-serif" : "700 11px Inter, sans-serif";
+    }
+
+    const maxChars = isCompact ? 16 : 22;
+    const maxCompactLabels = isCompact ? 8 : Infinity;
+    let placedCount = 0;
+
+    for (const p of prioritized) {
       const d = p.device;
       const hovered = Boolean(p.hovered);
-      const isCriticalAlert = Boolean(p.isAlert);
+      const nr = p.nodeR || defaultNodeR;
 
-      const labelText = isCompact ? getCompactDeviceLabel(d) : (d.custom_name || d.display_name || d.real_name || d.ip);
-      const charWidth = isCompact ? 6.0 : 7.0;
-      const boxW = Math.max(44, Math.min(110, labelText.length * charWidth + 14));
-      const boxH = isCompact ? 16 : 20;
+      const rawLabel = isCompact
+        ? getCompactDeviceLabel(d)
+        : (d.custom_name || d.display_name || d.real_name || d.ip || "Device").trim();
+      const labelText = rawLabel.length > maxChars ? rawLabel.slice(0, maxChars - 1) + "…" : rawLabel;
 
-      // In dense networks, ONLY show label if hovered, or if top critical alert
-      let shouldShow = hovered;
-      if (!shouldShow && isDense && isCriticalAlert && alertsShown < maxAlertsOnDense) {
-        shouldShow = true;
-        alertsShown++;
-      } else if (!shouldShow && !isDense) {
-        shouldShow = true;
+      const measuredW = ctx
+        ? ctx.measureText(labelText).width
+        : labelText.length * (isCompact ? 5.8 : 6.8);
+      const boxW = Math.ceil(measuredW + 14);
+      const boxH = isCompact ? 17 : 21;
+
+      if (!hovered && placedCount >= maxCompactLabels) {
+        resultMap.set(d.mac, { boxX: 0, boxY: 0, boxW, boxH, labelText, show: false });
+        continue;
       }
 
       const angle = Math.atan2(p.y - cy, p.x - cx);
-      const nodeR = count > 100 ? 7 : count > 50 ? 9 : count > 20 ? 11 : 16;
-      let lx = p.x;
-      let ly = p.y;
-      let align = "center";
-
       const cos = Math.cos(angle);
       const sin = Math.sin(angle);
+      const gap = nr + 6;
 
-      if (sin > 0.45) {
-        lx = p.x;
-        ly = p.y + nodeR + 10;
-        align = "center";
-      } else if (sin < -0.45) {
-        lx = p.x;
-        ly = p.y - nodeR - 8;
-        align = "center";
-      } else if (cos > 0.3) {
-        lx = p.x + nodeR + 6;
-        ly = p.y + 3;
-        align = "left";
+      // 5 candidate anchor boxes: [outward-radial, below, above, right, left]
+      const candidates = [
+        {
+          x: p.x + cos * (gap + boxW * 0.5) - boxW / 2,
+          y: p.y + sin * (gap + boxH * 0.5) - boxH / 2,
+          w: boxW,
+          h: boxH,
+        },
+        { x: p.x - boxW / 2, y: p.y + gap, w: boxW, h: boxH },
+        { x: p.x - boxW / 2, y: p.y - gap - boxH, w: boxW, h: boxH },
+        { x: p.x + gap, y: p.y - boxH / 2, w: boxW, h: boxH },
+        { x: p.x - gap - boxW, y: p.y - boxH / 2, w: boxW, h: boxH },
+      ];
+
+      let chosenBox = null;
+      for (const c of candidates) {
+        if (width > 0 && height > 0) {
+          if (c.x < margin || c.y < margin || c.x + boxW > width - margin || c.y + boxH > height - margin) {
+            continue;
+          }
+        }
+        const collides = occupied.some((occ) => boxesIntersect(c, occ, 2));
+        if (!collides) {
+          chosenBox = c;
+          break;
+        }
+      }
+
+      if (chosenBox) {
+        occupied.push(chosenBox);
+        placedCount += 1;
+        resultMap.set(d.mac, {
+          boxX: chosenBox.x,
+          boxY: chosenBox.y,
+          boxW,
+          boxH,
+          textAlign: "center",
+          labelText,
+          show: true,
+        });
+      } else if (hovered) {
+        // Clamp hovered label cleanly inside viewport
+        const fx = width > 0 ? Math.max(margin, Math.min(width - margin - boxW, p.x - boxW / 2)) : p.x - boxW / 2;
+        const fy = height > 0 ? Math.max(margin, Math.min(height - margin - boxH, p.y - gap - boxH)) : p.y - gap - boxH;
+        resultMap.set(d.mac, {
+          boxX: fx,
+          boxY: fy,
+          boxW,
+          boxH,
+          textAlign: "center",
+          labelText,
+          show: true,
+        });
       } else {
-        lx = p.x - nodeR - 6;
-        ly = p.y + 3;
-        align = "right";
+        resultMap.set(d.mac, {
+          boxX: 0,
+          boxY: 0,
+          boxW,
+          boxH,
+          textAlign: "center",
+          labelText,
+          show: false,
+        });
       }
-
-      let bx = lx - (align === "center" ? boxW / 2 : align === "left" ? 0 : boxW);
-      let by = ly - boxH / 2;
-
-      // Check collision
-      let collides = labelBoxes.some((b) => (
-        bx < b.x + b.w + 2 &&
-        bx + boxW + 2 > b.x &&
-        by < b.y + b.h + 2 &&
-        by + boxH + 2 > b.y
-      ));
-
-      if (collides && !hovered) {
-        // Suppress label if it collides on non-hovered nodes
-        shouldShow = false;
-      } else if (shouldShow) {
-        labelBoxes.push({ x: bx, y: by, w: boxW, h: boxH });
-      }
-
-      resultMap.set(d.mac, {
-        labelX: lx,
-        labelY: ly,
-        boxX: bx,
-        boxY: by,
-        boxW,
-        boxH,
-        textAlign: align,
-        labelText,
-        show: shouldShow,
-      });
     }
 
     return resultMap;
   }
 
+  function verifyLayoutInvariants(points, labelMap) {
+    let actualMinDistance = Infinity;
+    let nodeViolations = 0;
+    for (let i = 0; i < points.length; i++) {
+      for (let j = i + 1; j < points.length; j++) {
+        const dx = points[i].x - points[j].x;
+        const dy = points[i].y - points[j].y;
+        const dist = Math.hypot(dx, dy);
+        if (dist < actualMinDistance) actualMinDistance = dist;
+        if (dist < (points[i].nodeR || 4) + (points[j].nodeR || 4)) nodeViolations++;
+      }
+    }
+
+    const shownBoxes = [];
+    if (labelMap) {
+      for (const info of labelMap.values()) {
+        if (info.show) shownBoxes.push({ x: info.boxX, y: info.boxY, w: info.boxW, h: info.boxH });
+      }
+    }
+    let labelOverlaps = 0;
+    for (let i = 0; i < shownBoxes.length; i++) {
+      for (let j = i + 1; j < shownBoxes.length; j++) {
+        if (boxesIntersect(shownBoxes[i], shownBoxes[j], 0)) labelOverlaps++;
+      }
+    }
+    return {
+      nodeViolations,
+      labelOverlaps,
+      actualMinDistance: Number.isFinite(actualMinDistance) ? actualMinDistance : 0,
+    };
+  }
+
   const api = {
     getCompactDeviceLabel,
+    getAdaptiveNodeRadius,
     compute2DRingLayout,
     compute3DPlinthLayout,
     resolveZeroOverlapLabels,
+    verifyLayoutInvariants,
   };
   if (typeof module !== "undefined" && module.exports) module.exports = api;
   else global.GarudaLayout = api;

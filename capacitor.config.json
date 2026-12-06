@@ -1,0 +1,10 @@
+{
+  "appId": "com.garuda.guardian",
+  "appName": "GARUDA",
+  "webDir": "dist/android-web",
+  "bundledWebRuntime": false,
+  "server": {
+    "androidScheme": "http",
+    "cleartext": true
+  }
+}
