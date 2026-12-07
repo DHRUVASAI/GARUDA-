@@ -42,6 +42,7 @@ import { isFirebaseAuthConfigured, type VerifiedFirebaseCaller } from './firebas
 import {
   fingerprintDevice,
   probeDeviceOpenPorts,
+  probeHttpTlsBanners,
   probeMdnsNeighbors,
   probeNetbiosNames,
   probeSsdpNeighbors,
@@ -1228,20 +1229,22 @@ export class GarudaStore {
       if (onlineTargets.length > 0) {
         const targetIps = onlineTargets.map((d) => d.ip);
         const [ssdpMap, mdnsMap, netbiosMap, rdnsMap, portMap] = await Promise.all([
-          probeSsdpNeighbors(600),
-          probeMdnsNeighbors(600),
+          probeSsdpNeighbors(650, netInfo.local_ip),
+          probeMdnsNeighbors(650, targetIps, netInfo.local_ip),
           probeNetbiosNames(targetIps, 450),
-          reverseDnsBatch(targetIps, 350),
+          reverseDnsBatch(targetIps, 450, netInfo.gateway_ip),
           probeDeviceOpenPorts(targetIps, 350),
         ]);
+        const bannerMap = await probeHttpTlsBanners(targetIps, portMap, 450);
         let enrichedAny = false;
         for (const dev of onlineTargets) {
           const ssdp = ssdpMap.get(dev.ip);
           const mdns = mdnsMap.get(dev.ip);
           const nbName = netbiosMap.get(dev.ip);
+          const banner = bannerMap.get(dev.ip);
           const hostname = rdnsMap.get(dev.ip) || nbName;
           const openPorts = portMap.get(dev.ip);
-          if (!ssdp && !mdns && !hostname && (!openPorts || openPorts.length === 0)) continue;
+          if (!ssdp && !mdns && !hostname && !banner && (!openPorts || openPorts.length === 0)) continue;
           const fp = fingerprintDevice({
             ip: dev.ip,
             mac: dev.mac,
@@ -1250,7 +1253,7 @@ export class GarudaStore {
             mdns_services: mdns?.mdns_services,
             mdns_txt: mdns?.mdns_txt,
             ssdp_server: ssdp?.ssdp_server || null,
-            ssdp_friendly_name: ssdp?.ssdp_friendly_name || null,
+            ssdp_friendly_name: ssdp?.ssdp_friendly_name || banner || null,
             ssdp_manufacturer: ssdp?.ssdp_manufacturer || null,
             ssdp_model: ssdp?.ssdp_model || null,
             open_ports: openPorts,

@@ -1,6 +1,8 @@
 import dgram from 'node:dgram';
 import dns from 'node:dns/promises';
 import net from 'node:net';
+import os from 'node:os';
+import tls from 'node:tls';
 import { lookupOuiVendor } from './osProbes';
 
 export interface DeviceFingerprintInput {
@@ -492,18 +494,24 @@ export function fingerprintDevice(input: DeviceFingerprintInput): DeviceFingerpr
     inferredOs = 'Virtual Switch / Hypervisor';
     nameSource = 'ieee_oui';
     confidence = 90;
-  } else if (COMPANY_DEFAULT_DEVICE[company] && !input.open_ports?.some((p) => [62078, 3000, 3001, 8008, 8009, 5555].includes(p))) {
+  } else if (COMPANY_DEFAULT_DEVICE[company] && !input.open_ports?.some((p) => [62078, 3000, 3001, 8008, 8009, 5555, 7000, 6466, 631, 9100].includes(p))) {
     const fallback = COMPANY_DEFAULT_DEVICE[company];
     deviceName = fallback.name;
     if (inferredType === 'unknown') inferredType = fallback.type;
     if (inferredOs === 'Unknown OS') inferredOs = fallback.os;
     nameSource = 'ieee_oui';
     confidence = 76;
-  } else if (input.open_ports?.includes(62078)) {
+  } else if (input.open_ports?.some((p) => p === 631 || p === 9100)) {
+    deviceName = company !== 'Unknown' && company !== 'Unknown Manufacturer' ? `${company} Network Printer` : 'Network Printer (IPP)';
+    inferredType = 'printer';
+    inferredOs = 'Network Print Server (IPP)';
+    nameSource = 'port_fingerprint';
+    confidence = 88;
+  } else if (input.open_ports?.includes(62078) || input.open_ports?.includes(7000)) {
     deviceName = input.ip ? `Apple iPhone / iPad (${input.ip})` : 'Apple iPhone / iPad';
     company = 'Apple';
     inferredType = 'phone';
-    inferredOs = 'iOS / iPadOS (lockdownd)';
+    inferredOs = input.open_ports?.includes(62078) ? 'iOS / iPadOS (lockdownd)' : 'Apple iOS / AirPlay';
     nameSource = 'port_fingerprint';
     confidence = 86;
   } else if (input.open_ports?.some((p) => p === 3000 || p === 3001)) {
@@ -513,7 +521,7 @@ export function fingerprintDevice(input: DeviceFingerprintInput): DeviceFingerpr
     inferredOs = 'webOS';
     nameSource = 'port_fingerprint';
     confidence = 85;
-  } else if (input.open_ports?.some((p) => p === 8008 || p === 8009)) {
+  } else if (input.open_ports?.some((p) => p === 8008 || p === 8009 || p === 6466)) {
     deviceName = input.ip ? `Android / Google Cast Device (${input.ip})` : 'Android / Google Cast Device';
     company = company !== 'Unknown' ? company : 'Google';
     inferredType = 'tv';
@@ -607,9 +615,24 @@ async function fetchLocalUpnpXml(locationUrl: string): Promise<{
   }
 }
 
-export async function probeSsdpNeighbors(timeoutMs = 700): Promise<Map<string, ActiveLanDeviceMetadata>> {
+function isHostLocalIp(ip?: string | null): boolean {
+  if (!ip || ip.startsWith('127.')) return false;
+  for (const addrs of Object.values(os.networkInterfaces())) {
+    if (!addrs) continue;
+    for (const a of addrs) {
+      if (a.family === 'IPv4' && a.address === ip) return true;
+    }
+  }
+  return false;
+}
+
+export async function probeSsdpNeighbors(
+  timeoutMs = 700,
+  localIp?: string | null,
+): Promise<Map<string, ActiveLanDeviceMetadata>> {
   const found = new Map<string, ActiveLanDeviceMetadata>();
   const locations = new Map<string, string>();
+  const useLocalIface = isHostLocalIp(localIp);
 
   await new Promise<void>((resolve) => {
     let sock: dgram.Socket | null = null;
@@ -649,8 +672,15 @@ export async function probeSsdpNeighbors(timeoutMs = 700): Promise<Map<string, A
           locations.set(rinfo.address, location);
         }
       });
-      sock.bind(0, () => {
+      const sendDiscovery = () => {
         if (closed || !sock) return;
+        if (useLocalIface && localIp) {
+          try {
+            sock.setMulticastInterface(localIp);
+          } catch {
+            // ignore
+          }
+        }
         const probe = Buffer.from(
           'M-SEARCH * HTTP/1.1\r\n' +
             'HOST: 239.255.255.250:1900\r\n' +
@@ -663,7 +693,12 @@ export async function probeSsdpNeighbors(timeoutMs = 700): Promise<Map<string, A
         } catch {
           // ignore
         }
-      });
+      };
+      if (useLocalIface && localIp) {
+        sock.bind(0, localIp, sendDiscovery);
+      } else {
+        sock.bind(0, sendDiscovery);
+      }
     } catch {
       clearTimeout(timer);
       finish();
@@ -686,14 +721,31 @@ export async function probeSsdpNeighbors(timeoutMs = 700): Promise<Map<string, A
   return found;
 }
 
-export async function reverseDnsBatch(ips: string[], timeoutMs = 350): Promise<Map<string, string>> {
+export async function reverseDnsBatch(
+  ips: string[],
+  timeoutMs = 450,
+  gatewayIp?: string | null,
+): Promise<Map<string, string>> {
   const results = new Map<string, string>();
   const targets = ips.filter((ip) => isPrivateRfc1918(ip)).slice(0, 32);
+  let gwResolver: dns.Resolver | null = null;
+  if (gatewayIp && isPrivateRfc1918(gatewayIp)) {
+    try {
+      gwResolver = new dns.Resolver();
+      gwResolver.setServers([gatewayIp]);
+    } catch {
+      gwResolver = null;
+    }
+  }
+
   await Promise.all(
     targets.map(async (ip) => {
+      const lookups: Array<Promise<string[]>> = [dns.reverse(ip)];
+      if (gwResolver) lookups.push(gwResolver.reverse(ip));
+      for (const p of lookups) p.catch(() => []);
       try {
         const hostnames = await Promise.race([
-          dns.reverse(ip),
+          Promise.any(lookups.map((p) => p.then((res) => (res && res[0] ? res : Promise.reject(new Error('empty')))))),
           new Promise<string[]>((_, rej) => setTimeout(() => rej(new Error('rdns timeout')), timeoutMs)),
         ]);
         if (hostnames && hostnames[0]) {
@@ -725,9 +777,12 @@ function extractReadableDnsStrings(packet: Buffer): { names: string[]; txt: Reco
   const names = new Set<string>();
   const txt: Record<string, string> = {};
 
-  // Match .local hostnames and service names
-  const nameMatches = raw.match(/[a-zA-Z0-9][a-zA-Z0-9_-]{1,48}(?:\._[a-z0-9-]+)?\.local/gi) || [];
-  for (const m of nameMatches) names.add(m);
+  // Match .local hostnames and service names (allow Apple/Android spaces & apostrophes before .local)
+  const nameMatches = raw.match(/[a-zA-Z0-9][a-zA-Z0-9 '’_-]{1,48}(?:\._[a-z0-9-]+)?\.local/gi) || [];
+  for (const m of nameMatches) {
+    const clean = m.replace(/\s+/g, ' ').trim();
+    if (clean.length >= 4 && !/^\d+\.local$/i.test(clean)) names.add(clean);
+  }
 
   // Match TXT key=value pairs (md=Google Nest Mini, fn=Living Room, am=AppleTV, etc.)
   const txtMatches = raw.match(/\b(md|fn|model|am|ty|product|os)=[a-zA-Z0-9 ._/-]{2,48}/g) || [];
@@ -744,8 +799,15 @@ function extractReadableDnsStrings(packet: Buffer): { names: string[]; txt: Reco
  * Active mDNS/Bonjour multicast probe (224.0.0.251:5353) discovering Apple, Google Cast/Nest,
  * AirPlay, HomeKit, and IPP printers on RFC1918 local networks.
  */
-export async function probeMdnsNeighbors(timeoutMs = 550): Promise<Map<string, ActiveLanDeviceMetadata>> {
+export async function probeMdnsNeighbors(
+  timeoutMs = 650,
+  targetIps: string[] = [],
+  localIp?: string | null,
+): Promise<Map<string, ActiveLanDeviceMetadata>> {
   const found = new Map<string, ActiveLanDeviceMetadata>();
+  const useLocalIface = isHostLocalIp(localIp);
+  const validTargets = targetIps.filter((ip) => isPrivateRfc1918(ip)).slice(0, 24);
+
   await new Promise<void>((resolve) => {
     let sock: dgram.Socket | null = null;
     let closed = false;
@@ -787,17 +849,27 @@ export async function probeMdnsNeighbors(timeoutMs = 550): Promise<Map<string, A
         Object.assign(existing.mdns_txt, parsed.txt);
         found.set(rinfo.address, existing);
       });
-      sock.bind(0, () => {
+      const sendMdns = () => {
         if (closed || !sock) return;
+        if (useLocalIface && localIp) {
+          try {
+            sock.setMulticastInterface(localIp);
+          } catch {
+            // ignore
+          }
+        }
         const queries = [
           '_services._dns-sd._udp.local',
           '_googlecast._tcp.local',
           '_airplay._tcp.local',
+          '_raop._tcp.local',
           '_companion-link._tcp.local',
           '_apple-mobdev2._tcp.local',
           '_homekit._tcp.local',
           '_adb-tls-connect._tcp.local',
+          '_androidtvremote2._tcp.local',
           '_ipp._tcp.local',
+          '_smb._tcp.local',
         ];
         for (const q of queries) {
           try {
@@ -806,7 +878,21 @@ export async function probeMdnsNeighbors(timeoutMs = 550): Promise<Map<string, A
             // ignore
           }
         }
-      });
+        // Unicast mDNS reverse-PTR directly to each neighbor IP (works even if AP drops multicast)
+        for (const ip of validTargets) {
+          const revPtr = `${ip.split('.').reverse().join('.')}.in-addr.arpa`;
+          try {
+            if (!closed) sock.send(buildDnsQueryPacket(revPtr, 12), 5353, ip, () => {});
+          } catch {
+            // ignore
+          }
+        }
+      };
+      if (useLocalIface && localIp) {
+        sock.bind(0, localIp, sendMdns);
+      } else {
+        sock.bind(0, sendMdns);
+      }
     } catch {
       clearTimeout(timer);
       finish();
@@ -902,7 +988,7 @@ export async function probeDeviceOpenPorts(
   const targets = ips.filter((ip) => isPrivateRfc1918(ip)).slice(0, 32);
   if (!targets.length) return results;
 
-  const portsToCheck = [62078, 3000, 3001, 8008, 8009, 5555, 4070, 55443, 60000, 631, 9100, 80];
+  const portsToCheck = [62078, 7000, 3000, 3001, 8008, 8009, 5555, 6466, 4070, 55443, 60000, 631, 9100, 554, 8000, 80, 443, 8080, 445];
   const tasks: Array<Promise<void>> = [];
 
   for (const ip of targets) {
@@ -938,4 +1024,107 @@ export async function probeDeviceOpenPorts(
 
   await Promise.all(tasks);
   return results;
+}
+
+/**
+ * Grabs lightweight HTTP titles / Server headers / Chromecast JSON / TLS certificate CNs from
+ * already-detected open LAN ports (Strict RFC1918 only, zero external SSRF).
+ */
+export async function probeHttpTlsBanners(
+  ips: string[],
+  portMap: Map<string, number[]>,
+  timeoutMs = 450,
+): Promise<Map<string, string>> {
+  const banners = new Map<string, string>();
+  const targets = ips.filter((ip) => isPrivateRfc1918(ip)).slice(0, 24);
+
+  const probeHttp = async (ip: string, port: number, pathStr = '/'): Promise<string | null> => {
+    try {
+      const ctrl = new AbortController();
+      const t = setTimeout(() => ctrl.abort(), timeoutMs);
+      const res = await fetch(`http://${ip}:${port}${pathStr}`, { signal: ctrl.signal });
+      clearTimeout(t);
+      const serverHdr = res.headers.get('server') || '';
+      const body = (await res.text()).slice(0, 8192);
+      if (port === 8008 && pathStr.includes('eureka_info')) {
+        try {
+          const j = JSON.parse(body) as { name?: string };
+          if (j?.name && j.name.length >= 2) return j.name.trim();
+        } catch {
+          // ignore
+        }
+      }
+      const titleMatch = /<title[^>]*>([^<]{2,80})<\/title>/i.exec(body);
+      const title = titleMatch ? titleMatch[1].replace(/\s+/g, ' ').trim() : '';
+      if (title && !/^(404|403|401|error|index|home|login|welcome)$/i.test(title)) return title;
+      if (serverHdr && !/^(nginx|apache|lighttpd|httpd|micro_httpd|goahead)$/i.test(serverHdr.split('/')[0].trim())) {
+        return serverHdr.slice(0, 60).trim();
+      }
+    } catch {
+      // ignore
+    }
+    return null;
+  };
+
+  const probeTlsCert = (ip: string, port = 443): Promise<string | null> =>
+    new Promise((resolve) => {
+      let done = false;
+      const sock = tls.connect({ host: ip, port, rejectUnauthorized: false, servername: ip }, () => {
+        if (done) return;
+        done = true;
+        try {
+          const cert = sock.getPeerCertificate();
+          const cn = typeof cert?.subject?.CN === 'string' ? cert.subject.CN.trim() : '';
+          const org = typeof cert?.subject?.O === 'string' ? cert.subject.O.trim() : '';
+          sock.destroy();
+          if (cn && !/^(localhost|\d+\.\d+\.\d+\.\d+|\*)$/i.test(cn)) {
+            resolve(org && !cn.toLowerCase().includes(org.toLowerCase()) ? `${org} ${cn}` : cn);
+          } else if (org && !/^(unknown|default|self-signed)$/i.test(org)) {
+            resolve(org);
+          } else {
+            resolve(null);
+          }
+        } catch {
+          sock.destroy();
+          resolve(null);
+        }
+      });
+      sock.setTimeout(timeoutMs);
+      const bail = () => {
+        if (done) return;
+        done = true;
+        sock.destroy();
+        resolve(null);
+      };
+      sock.on('timeout', bail);
+      sock.on('error', bail);
+    });
+
+  await Promise.all(
+    targets.map(async (ip) => {
+      const open = portMap.get(ip) || [];
+      if (!open.length) return;
+      if (open.includes(8008)) {
+        const name = await probeHttp(ip, 8008, '/setup/eureka_info');
+        if (name) {
+          banners.set(ip, name);
+          return;
+        }
+      }
+      for (const p of [631, 80, 8080]) {
+        if (!open.includes(p)) continue;
+        const b = await probeHttp(ip, p, '/');
+        if (b) {
+          banners.set(ip, b);
+          return;
+        }
+      }
+      if (open.includes(443)) {
+        const cn = await probeTlsCert(ip, 443);
+        if (cn) banners.set(ip, cn);
+      }
+    }),
+  );
+
+  return banners;
 }
