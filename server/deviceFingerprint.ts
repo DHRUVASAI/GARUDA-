@@ -124,6 +124,16 @@ const COMPANY_ALIASES: Array<[RegExp, string]> = [
   [/\bgarmin\b/i, 'Garmin'],
   [/\bfitbit\b/i, 'Fitbit'],
   [/\bchongqing\s+fugui\b/i, 'Foxconn / OEM Wi-Fi'],
+  [/\bsjit\b/i, 'SJIT'],
+  [/\bazurewave\b/i, 'AzureWave'],
+  [/\blite-?on\b/i, 'Lite-On'],
+  [/\bmurata\b/i, 'Murata'],
+  [/\bfn-?link\b/i, 'Fn-Link'],
+  [/\bampak\b/i, 'Ampak'],
+  [/\bbilian\b/i, 'Bilian'],
+  [/\bcloud network technology\b/i, 'CloudNet'],
+  [/\btexas instruments\b/i, 'Texas Instruments'],
+  [/\bwingtech\b|\bhuaqin\b|\blongcheer\b/i, 'Android OEM'],
   [/\bvmware\b|\bvirtualbox\b|\bqemu\b|\bproxmox\b|\bdocker\b/i, 'Virtual / Container Host'],
 ];
 
@@ -282,8 +292,20 @@ const COMPANY_DEFAULT_DEVICE: Record<
   Honor: { name: 'Honor Smartphone', type: 'phone', os: 'Android (MagicOS)' },
   Nokia: { name: 'Nokia Phone / Fiber ONT', type: 'phone', os: 'Android / Embedded' },
   Intel: { name: 'Intel Wi-Fi Laptop / PC', type: 'laptop', os: 'Windows / Linux' },
-  Realtek: { name: 'PC / Smart Device (Realtek NIC)', type: 'laptop', os: 'Windows / Linux' },
-  Broadcom: { name: 'Smart Device / Router (Broadcom Wi-Fi)', type: 'iot', os: 'Embedded Linux' },
+  Realtek: { name: 'PC / Smart Device (Realtek Wi-Fi Chip)', type: 'laptop', os: 'Windows / Linux' },
+  Broadcom: { name: 'Smart Device / Router (Broadcom Wi-Fi Radio)', type: 'iot', os: 'Embedded Linux' },
+  Qualcomm: { name: 'Phone / Router (Qualcomm Wi-Fi Radio)', type: 'phone', os: 'Android / Embedded' },
+  MediaTek: { name: 'Smart TV / Phone / Router (MediaTek Wi-Fi Chip)', type: 'iot', os: 'Android / Embedded' },
+  SJIT: { name: 'Smart Appliance / IoT (SJIT Wi-Fi/UWB Radio Module)', type: 'iot', os: 'Embedded Wi-Fi / UWB IoT' },
+  AzureWave: { name: 'Laptop / Smart TV (AzureWave Wi-Fi Radio)', type: 'iot', os: 'Windows / Embedded Wi-Fi' },
+  'Lite-On': { name: 'Laptop / Smart TV (Lite-On Wi-Fi Module)', type: 'laptop', os: 'Windows / Embedded' },
+  Murata: { name: 'Phone / Smart Home IoT (Murata Wi-Fi Radio)', type: 'iot', os: 'iOS / Android / Embedded' },
+  'Fn-Link': { name: 'Smart TV / Set-Top Box (Fn-Link Wi-Fi Module)', type: 'tv', os: 'Android TV / Embedded' },
+  Ampak: { name: 'Smart TV / Tablet (Ampak Wi-Fi Radio)', type: 'iot', os: 'Android / Embedded' },
+  Bilian: { name: 'Smart TV / IoT (Bilian Wi-Fi Module)', type: 'iot', os: 'Embedded Wi-Fi' },
+  CloudNet: { name: 'Laptop / Smart Device (CloudNet Wi-Fi Module)', type: 'laptop', os: 'Windows / Linux' },
+  'Texas Instruments': { name: 'Smart Plug / Bulb / Hub (TI Wi-Fi Radio)', type: 'iot', os: 'Embedded RTOS' },
+  'Android OEM': { name: 'Android Smartphone (OEM Hardware)', type: 'phone', os: 'Android' },
   Canon: { name: 'Canon Network Printer', type: 'printer', os: 'Canon Print OS' },
   Epson: { name: 'Epson Network Printer', type: 'printer', os: 'Epson Print OS' },
   Brother: { name: 'Brother Network Printer', type: 'printer', os: 'Brother Print OS' },
@@ -545,9 +567,13 @@ export function fingerprintDevice(input: DeviceFingerprintInput): DeviceFingerpr
     nameSource = 'ieee_oui';
     confidence = 70;
   } else if (isRandomizedMac) {
-    deviceName = input.ip ? `Private-MAC Mobile / Laptop (${input.ip})` : 'Private-MAC Mobile / Laptop';
+    deviceName = input.ip
+      ? `Private-MAC Phone / Laptop (Brand Hidden · ${input.ip})`
+      : 'Private-MAC Phone / Laptop (Brand Hidden)';
     if (inferredType === 'unknown') inferredType = 'phone';
-    if (inferredOs === 'Unknown OS') inferredOs = 'iOS / Android / Windows 11 (MAC Randomization)';
+    if (inferredOs === 'Unknown OS') {
+      inferredOs = 'iOS / Android Private Wi-Fi Address (Turn off to show brand)';
+    }
     nameSource = 'laa_heuristic';
     confidence = 58;
   } else {

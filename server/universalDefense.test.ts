@@ -255,6 +255,13 @@ test('Regression: generic HP OUI never leaks OMEN/Printer and Hyper-V/VirtualBox
   assert.equal(isVirtualNetworkAdapter('Ethernet 2', '0A:00:27:00:00:02'), true);
   assert.equal(isVirtualNetworkAdapter('Wi-Fi', '90:09:DF:D4:4C:9D'), false);
 
+  const sjitIoT = fingerprintDevice({
+    ip: '192.168.0.100',
+    mac: '34:FC:99:31:D4:87',
+  });
+  assert.match(sjitIoT.device_name, /SJIT.*Radio Module/i);
+  assert.equal(sjitIoT.device_type, 'iot');
+
   await assert.doesNotReject(async () => {
     await activeSubnetSweep('127.0.0.1/24', '127.0.0.1', 50);
     await probeSsdpNeighbors(40);
